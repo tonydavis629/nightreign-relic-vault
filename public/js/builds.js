@@ -2,7 +2,12 @@
 // so they survive data updates. Shape on disk (presets.json and localStorage):
 //   { id, name, nightfarer, excludeDeepEffects, cursePenalty,
 //     effects: [{ slug, min, max, priority }],          // wanted; min >= 1 means required
-//     avoid:   [{ slug, priority, block? }] }           // block = never allowed, else a soft penalty
+//     avoid:   [{ slug, priority, block?, max? }],    // block = never allowed, else a soft penalty; max = at most
+//                                                       // that many copies (the ones allowed still count against)
+//     categories: [{ id, priority, exclude: [slug] }], // wanted effect categories (categories.js), with the
+//                                                       // member effects unticked by hand
+//                                                       // and the attack it aims at (target: { id, name })
+//     situational: "full" | "half" | "off" }           // how category effects that need a situation count
 // Older builds kept curses and exclusions in `effects` (max 0 = excluded); those load into `avoid`.
 //
 // Effects that come in strengths ("Physical Attack Up", "+1" ... "+4") form a family.
@@ -11,8 +16,12 @@
 //  - Per-strength families (no level stacks with itself, but different strengths add up, e.g.
 //    "Defeating enemies fills more of the Art gauge" + "+1"): every strength is its own entry with
 //    its own priority, matched exactly.
-import { EffectType, isSameGroup } from "./game-data.js";
-import { DEFAULT_RANK, clampRank, rankOf } from "./priority.js";
+//
+// A wanted effect keeps its own priority even when a wanted category also covers it: the category then
+// leaves it alone (see searchEntries).
+import { EffectType, isSameGroup, isSameGroupAndEqualOrBetter } from "./game-data.js";
+import { categoryById, categoryEffects, categoryWeights, memberStrength, SITUATIONAL } from "./categories.js";
+import { NEW_RANK, clampRank, rankOf, wantedWeight, weightForRank } from "./priority.js";
 
 export const CURSE_PENALTIES = ["off", "light", "strong"];
 
@@ -26,13 +35,16 @@ export function fromStored(gd, stored, bySlug = slugIndex(gd)) {
     cursePenalty: CURSE_PENALTIES.includes(stored.cursePenalty) ? stored.cursePenalty : "light",
     wanted: [],
     avoid: [],
+    categories: [],
+    situational: SITUATIONAL[stored.situational] ? stored.situational : "half",
   };
   let missing = 0;
   const seen = new Set();
   const addAvoid = (effect, e, block) => {
     if (seen.has(effect.key)) return;
     seen.add(effect.key);
-    build.avoid.push({ effectKey: effect.key, block, rank: rankOf(e) });
+    const cap = !block && Number.isInteger(e.max) && e.max > 0 && e.max < 10 && Array.isArray(stored.avoid) ? { max: e.max } : {};
+    build.avoid.push({ effectKey: effect.key, block, rank: rankOf(e), ...cap });
   };
   const legacy = !Array.isArray(stored.avoid); // saved before builds had an avoid list
   for (const e of stored.effects ?? []) {
@@ -65,6 +77,12 @@ export function fromStored(gd, stored, bySlug = slugIndex(gd)) {
     if (!effect) { missing++; continue; }
     addAvoid(effect, e, e.block === true);
   }
+  for (const c of stored.categories ?? []) {
+    if (!categoryById(c.id)) { missing++; continue; }
+    if (build.categories.some((x) => x.id === c.id)) continue;
+    const exclude = (c.exclude ?? []).map((slug) => bySlug.get(slug)?.key).filter((k) => k !== undefined);
+    build.categories.push({ id: c.id, rank: rankOf(c), exclude, ...(c.target?.id && { target: { id: String(c.target.id), name: String(c.target.name ?? "") } }) });
+  }
   return { build, missing };
 }
 
@@ -77,15 +95,17 @@ export function toStored(gd, build) {
     excludeDeepEffects: !build.includeDeep,
     cursePenalty: build.cursePenalty,
     effects: build.wanted.map((e) => ({ slug: slug(e.effectKey), min: e.minStacks, max: e.maxStacks, priority: e.rank })),
-    avoid: build.avoid.map((a) => ({ slug: slug(a.effectKey), priority: a.rank, ...(a.block && { block: true }) })),
+    avoid: build.avoid.map((a) => ({ slug: slug(a.effectKey), priority: a.rank, ...(a.block && { block: true }), ...(!a.block && a.max > 0 && { max: a.max }) })),
+    categories: (build.categories ?? []).map((c) => ({ id: c.id, priority: c.rank, exclude: c.exclude.map(slug), ...(c.target && { target: c.target }) })),
+    situational: build.situational ?? "half",
   };
 }
 
 export function emptyBuild(id, name, nightfarer) {
-  return { id, name, nightfarer, includeDeep: true, cursePenalty: "light", wanted: [], avoid: [] };
+  return { id, name, nightfarer, includeDeep: true, cursePenalty: "light", wanted: [], avoid: [], categories: [], situational: "half" };
 }
 
-export const newWanted = (gd, effect) => fitStacks(gd, { effectKey: effect.key, minStacks: 0, maxStacks: 10, rank: DEFAULT_RANK });
+export const newWanted = (gd, effect) => fitStacks(gd, { effectKey: effect.key, minStacks: 0, maxStacks: 10, rank: NEW_RANK });
 
 /** All strengths of `effect`'s family from weakest to strongest, or null when it has only one. */
 export function familyOf(gd, effect) {
@@ -148,13 +168,94 @@ export function mergeFamilies(gd, wanted) {
   }
   return out;
 }
+
+/** Effect key -> the wanted entry that gives it its own priority (stronger levels included, as the search counts them). */
+export function ownPriorities(gd, wanted) {
+  const own = new Map();
+  for (const entry of wanted) {
+    const effect = gd.effectByKey(entry.effectKey);
+    const levels = orBetterFamily(gd, effect)
+      ? gd.effectsByKey.filter((e) => e && !e.unknown && isSameGroupAndEqualOrBetter(effect, e))
+      : gd.stackableHigherLevel(effect);
+    for (const e of levels) {
+      const prev = own.get(e.key);
+      if (!prev || wantedWeight(entry) > wantedWeight(prev)) own.set(e.key, entry);
+    }
+  }
+  return own;
+}
+
+/**
+ * What a build scores. Wanted effects score at their own priority, and categories score every other member at
+ * the category's. `membersOf(categoryEntry)` lists the members that count (usable, ticked, not avoided).
+ * A wanted effect that a wanted category covers is also weighed by its real strength (never below a typical
+ * effect), so at the same priority it isn't worth less on its own than inside the category.
+ * `aimed` [{ cats, strengths }]: categories aimed at a real attack (targets.js). Their effects score what they add to that
+ * attack instead, whether or not the category lists them; effects that take away from it come back as `penalties`.
+ * `scale` (category id -> factor) makes a category pull harder or not at all (0), to balance several.
+ * Returns { entries (for buildSearch), penalties [{ effectKey, penalty }], effects (their effects), categories: [{ ...entry, cat, members }] }
+ * where members are the effects shown as part of the category, own-priority ones included.
+ */
+export function searchEntries(gd, build, membersOf, aimed = [], scale = new Map()) {
+  const own = ownPriorities(gd, build.wanted);
+  const blocked = new Set(build.avoid.filter((a) => a.block).map((a) => a.effectKey));
+  const entries = build.wanted.map((e) => ({
+    effectKey: e.effectKey, minStacks: e.minStacks, maxStacks: e.maxStacks, weight: wantedWeight(e),
+    orBetter: orBetterFamily(gd, gd.effectByKey(e.effectKey)),
+  }));
+  const scored = (effect, weight, exact) => ({ effectKey: effect.key, minStacks: 0, maxStacks: 10, weight, scoreOnly: true, exact });
+  const strengths = new Map(); // own-priority effect -> its best strength in the wanted categories
+  const categories = [];
+  const worth = new Map(); // effect -> score from the aimed categories
+  const avoided = new Set(build.avoid.map((a) => a.effectKey));
+  for (const g of aimed) {
+    const weight = g.cats.reduce((x, c) => x + weightForRank(c.rank) * (scale.get(c.id) ?? 1), 0);
+    for (const [e, s] of g.strengths) {
+      if (own.has(e.key)) strengths.set(e, Math.max(strengths.get(e) ?? 1, s));
+      else if (!avoided.has(e.key) && !g.cats.some((c) => c.exclude.includes(e.key))) worth.set(e, (worth.get(e) ?? 0) + s * weight);
+    }
+  }
+  const penalties = [];
+  for (const [e, w] of worth) {
+    if (w > 0) entries.push(scored(e, w, true));
+    else if (w < 0) penalties.push({ effectKey: e.key, penalty: -w });
+  }
+  for (const c of build.categories ?? []) {
+    const cat = categoryById(c.id);
+    if (!cat) continue;
+    const group = aimed.find((g) => g.cats.includes(c));
+    if (group) {
+      categories.push({ ...c, cat, aimed: true, members: [...group.strengths].filter(([, s]) => s > 0).map(([e]) => e) });
+      continue;
+    }
+    for (const e of categoryEffects(gd, cat)) {
+      const s = own.has(e.key) ? memberStrength(cat, e) : null;
+      if (s !== null) strengths.set(e, Math.max(strengths.get(e) ?? 1, s));
+    }
+    const active = membersOf(c).filter((e) => !blocked.has(e.key));
+    const weighed = categoryWeights(cat, active.filter((e) => !own.has(e.key)), weightForRank(c.rank) * (scale.get(c.id) ?? 1), build.situational);
+    entries.push(...weighed.map((m) => scored(m.effect, m.weight, m.exact)));
+    categories.push({ ...c, cat, members: [...weighed.map((m) => m.effect), ...active.filter((e) => own.has(e.key))] });
+  }
+  for (const [e, s] of strengths) {
+    if (!blocked.has(e.key)) entries.push(scored(e, wantedWeight(own.get(e.key)) * s, true));
+  }
+  return { entries, penalties, effects: [...new Set(entries.map((e) => gd.effectByKey(e.effectKey)))], categories };
+}
+
 export const newAvoid = (effect) => ({ effectKey: effect.key, block: true, rank: 5 });
+export const newCategory = (category) => ({ id: category.id, rank: NEW_RANK, exclude: [] });
+
+/** True when the build wants anything (an effect or a category), so a search can run. */
+export const wantsAnything = (build) => build.wanted.length > 0 || (build.categories?.length ?? 0) > 0;
 
 export function summary(build) {
   const req = build.wanted.filter((e) => e.minStacks > 0).length;
   const parts = [];
   if (req) parts.push(`${req} required`);
   if (build.wanted.length - req) parts.push(`${build.wanted.length - req} wanted`);
+  const cats = build.categories?.length ?? 0;
+  if (cats) parts.push(`${cats} goal${cats === 1 ? "" : "s"}`);
   if (build.avoid.length) parts.push(`${build.avoid.length} avoided`);
   return parts.join(" · ") || "empty";
 }
@@ -164,7 +265,9 @@ export function signature(build) {
   return JSON.stringify([
     build.nightfarer, build.includeDeep, build.cursePenalty,
     build.wanted.map((e) => `${e.effectKey}:${e.minStacks}:${e.maxStacks}:${e.minStacks > 0 ? "r" : clampRank(e.rank)}`).sort(),
-    build.avoid.map((a) => `${a.effectKey}:${a.block ? "b" : clampRank(a.rank)}`).sort(),
+    build.avoid.map((a) => `${a.effectKey}:${a.block ? "b" : `${clampRank(a.rank)}${a.max > 0 ? `<=${a.max}` : ""}`}`).sort(),
+    (build.categories ?? []).map((c) => `${c.id}:${clampRank(c.rank)}:${[...c.exclude].sort((x, y) => x - y).join(",")}${c.target ? `:${c.target.id}` : ""}`).sort(),
+    build.categories?.length ? build.situational : "",
   ]);
 }
 

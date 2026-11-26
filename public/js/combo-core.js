@@ -31,6 +31,10 @@
 //                         (upstream only did that for stacking effects)
 //   input.avoid_weights:  [[effectKey, penalty]] points subtracted for each copy of an effect the build
 //                         avoids (replaces curse_penalty for that effect, and it never scores positively)
+//   input.filler:         scales the points every unwanted effect gives (upstream's 0.1 to 0.2 each); the page uses a small
+//                         value so they only break ties instead of outweighing a real difference
+//   input.exact_keys:     effect keys whose weight already reflects their real strength (category members):
+//                         no generic discount for weaker levels, and a stacking copy scores in full
 
 import { Color, EffectType, isSameGroupAndEqualOrBetter, relicHasEffect } from "./game-data.js";
 
@@ -96,28 +100,41 @@ function filterRelics(relics, effects, enabledVessels, deep, blockedKeys, blocke
 }
 
 /**
- * @param selectedEntries [{ effectKey, minStacks, maxStacks, weight?, orBetter? }]
+ * @param selectedEntries [{ effectKey, minStacks, maxStacks, weight?, orBetter?, scoreOnly?, exact? }]
  *                        orBetter: any level of the effect's group at or above this one counts
+ *                        scoreOnly: only scores (a wanted category's member): no stack range, and no
+ *                                   expansion to stronger levels (each member is listed on its own)
+ *                        exact: weight is the effect's real strength (see input.exact_keys)
+ *                        An effect listed more than once scores with its highest weight.
  * @param cursePenalty    points lost per unselected curse (0 = upstream behavior)
  * @param avoidEntries    [{ effectKey, penalty }] effects to steer away from without forbidding them
  * Returns { input, relics, deepRelics } where `input` is the plain, structured-cloneable
  * search input (same shape as upstream's WASM SearchInput) and relics/deepRelics map
  * result indices back to relic objects.
  */
-export function buildSearch(gd, { nightfarer, selectedEffects, relics, deepRelics, enabledVessels, selectedEntries, cursePenalty = 0, avoidEntries = [] }) {
+export function buildSearch(gd, { nightfarer, selectedEffects, relics, deepRelics, enabledVessels, selectedEntries, cursePenalty = 0, avoidEntries = [], filler = 1 }) {
   const orBetter = new Set(selectedEntries.filter((e) => e.orBetter).map((e) => e.effectKey));
-  const levels = (effect) => (orBetter.has(effect.key) && effect.level !== undefined
-    ? gd.effectsByKey.filter((e) => e && !e.unknown && isSameGroupAndEqualOrBetter(effect, e))
-    : gd.stackableHigherLevel(effect));
+  const ranged = new Set(selectedEntries.filter((e) => !e.scoreOnly).map((e) => e.effectKey));
+  const memberOnly = new Set(selectedEntries.filter((e) => e.scoreOnly && !ranged.has(e.effectKey)).map((e) => e.effectKey));
+  const levels = (effect) => (memberOnly.has(effect.key) ? [effect]
+    : orBetter.has(effect.key) && effect.level !== undefined
+      ? gd.effectsByKey.filter((e) => e && !e.unknown && isSameGroupAndEqualOrBetter(effect, e))
+      : gd.stackableHigherLevel(effect));
   const expanded = selectedEffects.flatMap(levels);
+  const expandedKeys = new Set(expanded.map((e) => e.key));
   // A priority set on "Physical Attack Up" applies to the +1..+4 levels it expands to
   const weights = new Map();
-  for (const effect of selectedEffects) {
-    const w = selectedEntries.find((e) => e.effectKey === effect.key)?.weight ?? 1;
-    if (w === 1) continue;
-    for (const e of levels(effect)) weights.set(e.key, Math.max(weights.get(e.key) ?? 0, w));
+  for (const entry of selectedEntries) {
+    const effect = entry.maxStacks === 0 ? null : gd.effectByKey(entry.effectKey);
+    if (!effect) continue;
+    for (const e of entry.scoreOnly ? [effect] : levels(effect)) weights.set(e.key, Math.max(weights.get(e.key) ?? 0, entry.weight ?? 1));
   }
-  const expandedKeys = new Set(expanded.map((e) => e.key));
+  for (const [k, w] of weights) if (w === 1) weights.delete(k);
+  // Exact only when the strongest weight on that key came from a real strength
+  const exact = new Set();
+  for (const entry of selectedEntries) {
+    if (entry.exact && entry.maxStacks !== 0 && (weights.get(entry.effectKey) ?? 1) === (entry.weight ?? 1)) exact.add(entry.effectKey);
+  }
   const recommended = (gd.recommended[nightfarer] ?? []).filter((e) => !expandedKeys.has(e.key));
   const effects = [...expanded, ...recommended];
   const blockedKeys = selectedEntries.filter((e) => e.maxStacks === 0).map((e) => e.effectKey);
@@ -137,9 +154,11 @@ export function buildSearch(gd, { nightfarer, selectedEffects, relics, deepRelic
     relics: normal.map((r) => ({ color: r.color, effects: r.effects.map(([e]) => toEffect(e)) })),
     deep_relics: deep.map((r) => ({ color: r.color, effects: r.effects.flat().map(toEffect) })),
     enabled_vessels: enabledVessels.map((v) => v.slots),
-    selected_effect_ranges: selectedEntries.map((e) => ({ effect_key: e.effectKey, min_stacks: e.minStacks, max_stacks: e.maxStacks, ...(e.orBetter && { or_better: true }) })),
+    selected_effect_ranges: selectedEntries.filter((e) => !e.scoreOnly).map((e) => ({ effect_key: e.effectKey, min_stacks: e.minStacks, max_stacks: e.maxStacks, ...(e.orBetter && { or_better: true }) })),
   };
   if (weights.size) input.effect_weights = [...weights];
+  if (exact.size) input.exact_keys = [...exact];
+  if (filler !== 1) input.filler = filler;
   if (cursePenalty) input.curse_penalty = cursePenalty;
   // Avoiding "Reduced Vigor" also avoids its stronger levels
   const avoid = new Map();
@@ -200,6 +219,8 @@ export function prepareSearch(input, { compat = false, upstreamGroupSpace = comp
   for (const [k, w] of input.effect_weights ?? []) if (k < keySpace) weight[k] = w;
   const avoid = new Float32Array(keySpace);
   for (const [k, p] of input.avoid_weights ?? []) if (k < keySpace) avoid[k] = p;
+  const exact = new Uint8Array(keySpace);
+  for (const k of input.exact_keys ?? []) if (k < keySpace) exact[k] = 1;
   const recommended = new Uint8Array(keySpace);
   for (const e of input.recommended_effects) if (e.key < keySpace) recommended[e.key] = 1;
 
@@ -255,9 +276,11 @@ export function prepareSearch(input, { compat = false, upstreamGroupSpace = comp
     groupSpace,
     selected,
     weight,
+    filler: f(input.filler ?? 1),
     weighted: (input.effect_weights ?? []).some(([, w]) => w !== 1),
     cursePenalty: f(input.curse_penalty ?? 0),
     avoid,
+    exact,
     groupDupForAll: upstreamGroupDuplicates,
     selGroup,
     selLevel,
@@ -292,7 +315,7 @@ export function prepareSearch(input, { compat = false, upstreamGroupSpace = comp
 
 function calcPoints(ctx, idx6) {
   const gen = ++ctx.gen;
-  const { keyGen, groupGen, keySpace, groupSpace, selected, recommended, nightfarer, groupDupForAll, weight, weighted, cursePenalty, avoid } = ctx;
+  const { keyGen, groupGen, keySpace, groupSpace, selected, recommended, nightfarer, groupDupForAll, weight, weighted, cursePenalty, avoid, exact, filler } = ctx;
   let points = 0;
   let sbMask = 0;
   for (let s = 0; s < 6; s++) {
@@ -326,11 +349,14 @@ function calcPoints(ctx, idx6) {
       else if (debuff && !isSel && cursePenalty !== 0) points = f(points - cursePenalty);
       if (avoided === 0 && !(debuff && !isSel)) {
         if (isSel) {
-          const base = f((dup ? P_SELECTED_DUP : P_SELECTED) * mult);
+          const base = exact[k] === 1 ? P_SELECTED : f((dup ? P_SELECTED_DUP : P_SELECTED) * mult);
           points = f(points + (weighted ? f(base * weight[k]) : base));
         }
-        else if (usableChar && !dup) points = f(points + f(P_CHARACTER * mult));
-        else if (!isChar) points = f(points + f((recommended[k] === 1 ? P_RECOMMENDED : P_RANDOM) * mult));
+        else if (usableChar && !dup) points = f(points + (filler === 1 ? f(P_CHARACTER * mult) : f(f(P_CHARACTER * mult) * filler)));
+        else if (!isChar) {
+            const p = f((recommended[k] === 1 ? P_RECOMMENDED : P_RANDOM) * mult);
+            points = f(points + (filler === 1 ? p : f(p * filler)));
+          }
       }
       keyGen[k] = gen;
       if (inGroupSpace) groupGen[g] = gen;

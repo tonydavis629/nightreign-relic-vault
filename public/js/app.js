@@ -1,10 +1,15 @@
 // Relic Vault — main UI.
-import { buildSearch } from "./combo-core.js";
 import { SearchCancelled, cancelSearch, lastDiagnostics, searchCombos } from "./combo-client.js";
 import { Color, EffectType, ItemType, RELIC_COLORS, createGameData, isSameGroup, isSameGroupAndEqualOrBetter } from "./game-data.js";
 import { availableEffects as computeAvailableEffects, buildCharacter } from "./model.js";
-import { emptyBuild, familyName, familyOf, fitStacks, fromStored, newAvoid, newWanted, orBetterFamily, perStrength, signature, summary, toStored } from "./builds.js";
-import { MAX_RANK, avoidPenaltyForRank, clampRank, rankLabel, wantedWeight, weightForRank } from "./priority.js";
+import { archetypesOf } from "./archetypes.js";
+import { emptyBuild, familyName, familyOf, fitStacks, fromStored, newAvoid, newCategory, newWanted, orBetterFamily, ownPriorities, perStrength, signature, summary, toStored, wantsAnything } from "./builds.js";
+import { ATTACK_KINDS, ELEMENT_NAMES, METRICS, NO_RATE, STATUS_NAMES, WEAPON_TYPES, attackRows, explainAttack, rankRows, schoolNames, vitals } from "./combat.js";
+import { CATEGORIES, SITUATIONAL, categoryById, categoryEffects, memberStrength } from "./categories.js";
+import { DIMENSIONS, combine, effectValue } from "./effect-values.js";
+import { MAX_RANK, clampRank, importanceOf, rankForImportance, weightForRank } from "./priority.js";
+import { findCombos, needsCombatData } from "./balance.js";
+import { aimResult, inSlice, sliceOf } from "./targets.js";
 import { SaveParseError, parseSave } from "./save-parser.js";
 import { $, banner, colorChip, effectPicker, esc, relicCard, timeAgo, toast } from "./ui.js";
 
@@ -375,25 +380,28 @@ function openCompare(uid) {
 const nightfarer = () => state.gd.nightfarers.find((n) => n.id === state.combo.nightfarer) ?? state.gd.nightfarers[0];
 const orBetter = (e) => e.stacks && !e.maxLevel;
 const effectLabel = (e) => `${e.name}${orBetter(e) ? " (or better)" : ""}`;
-const RANKS = Array.from({ length: MAX_RANK }, (_, i) => i + 1);
-const rankName = (r) => (r === 1 ? "1 · highest" : rankLabel(r));
+
+
 
 /**
  * Every effect this Nightfarer can use: their own effects first, then A-Z with MMV-only ones last. Effects in none of
  * the character's relics are listed too (dimmed by the picker). MMV-only effects are offered
  * on modded saves, or when a relic has one. Effects already in the build are left out.
  */
+/** Can this Nightfarer use `e` here? Their own and shared effects; MMV-only ones on modded saves or when owned. */
+function usableHere(e) {
+  const nf = state.combo.nightfarer;
+  const modded = /\.co2$/i.test(state.fileName ?? "");
+  return Boolean(e) && !e.unknown &&
+    (!e.mmv || modded || availableEffects(character()).includes(e)) &&
+    (e.nightfarer === undefined || e.nightfarer === nf || ALWAYS_SELECTABLE.has(e.slug));
+}
 function selectableEffects() {
   const nf = state.combo.nightfarer;
-  const have = new Set(availableEffects(character()));
-  const modded = /\.co2$/i.test(state.fileName ?? "");
   const b = state.combo.build;
   const used = new Set(b ? [...b.wanted, ...b.avoid].map((e) => e.effectKey) : []);
   return state.gd.effectsByKey
-    .filter((e) =>
-      e && !e.unknown && !used.has(e.key) &&
-      (!e.mmv || modded || have.has(e)) &&
-      (e.nightfarer === undefined || e.nightfarer === nf || ALWAYS_SELECTABLE.has(e.slug)))
+    .filter((e) => usableHere(e) && !used.has(e.key))
     .sort((a, b) => (b.nightfarer === nf) - (a.nightfarer === nf) || Boolean(a.mmv) - Boolean(b.mmv) || a.name.localeCompare(b.name, undefined, { numeric: true }));
 }
 /** Wanted-effect choices: one entry per strength family (its weakest level), none already in the build. */
@@ -412,6 +420,10 @@ function wantOptions() {
 }
 /** Picker label: families by their plain name, since strength is chosen on the card. */
 const wantLabel = (e) => (familyOf(state.gd, e) ? familyName(state.gd, e) : effectLabel(e));
+
+/** Text the picker searches: a family is found by any of its strengths ("Physical Attack Up +3"). */
+const wantSearch = (e) => [wantLabel(e), ...(familyOf(state.gd, e) ?? []).map((m) => m.name)].join("\n");
+
 /** This effect or (for a family) any stronger level, as the search counts it. */
 const atLeast = (e) => (orBetterFamily(state.gd, e) ? familyOf(state.gd, e).filter((m) => m === e || m.level >= e.level) : [e]);
 const owned = (e) => atLeast(e).some(inRelics);
@@ -422,6 +434,25 @@ const avoidOptions = () => {
 };
 const inRelics = (e) => availableEffects(character()).includes(e);
 const notInRelicsHint = (e) => (owned(e) ? "" : "not in your relics");
+
+// ---------------------------------------------------------------------------
+// Effect categories (categories.js): one wanted entry that covers every matching effect, each weighed by
+// its real strength where known (effect-values.js).
+// ---------------------------------------------------------------------------
+/** The category's effects this Nightfarer can use. */
+const categoryMembers = (cat) => categoryEffects(state.gd, cat).filter(usableHere);
+/** Members a build's category entry counts: not unticked, not on the Avoid list. */
+function activeMembers(entry, build = state.combo.build) {
+  const cat = categoryById(entry.id);
+  if (!cat) return [];
+  const avoided = new Set(build.avoid.map((a) => a.effectKey));
+  return categoryMembers(cat).filter((e) => !entry.exclude.includes(e.key) && !avoided.has(e.key));
+}
+/** "+10.5% dmg" for a member's value in this category, "" when unknown. */
+function memberValueText(cat, e) {
+  const v = cat.dim && effectValue(e)?.[cat.dim];
+  return typeof v === "number" ? DIMENSIONS[cat.dim].show(v) : "";
+}
 
 // ---------------------------------------------------------------------------
 // Stacking, as the search counts it (data/stacking.json corrects the game data): every copy of an
@@ -506,10 +537,10 @@ function selectBuild(id, { quiet = false } = {}) {
   const stored = storedBuilds().find((b) => b.id === id);
   if (!stored) return;
   const { build, missing } = fromStored(state.gd, stored);
+  leaveBuild();
   state.combo.build = build;
   state.combo.nightfarer = build.nightfarer;
   state.combo.ui = {};
-  state.combo.result = null;
   store.set("combo.active", { ...store.get("combo.active", {}), [build.nightfarer]: id });
   saveNightfarer();
   if (quiet) return;
@@ -569,11 +600,12 @@ function migrateOldSettings() {
 function createBuild(name, from = null) {
   const id = newBuildId();
   const build = from ? { ...structuredClone(from), id, name } : emptyBuild(id, name, state.combo.nightfarer);
+  leaveBuild();
   state.combo.build = build;
   state.combo.ui = {};
-  state.combo.result = null;
   store.set("combo.active", { ...store.get("combo.active", {}), [build.nightfarer]: id });
   comboChanged();
+  if (folded().has("3")) toggleFold("3"); // a new build is edited next
   if (!from) $("#want-picker input")?.focus();
 }
 
@@ -583,9 +615,9 @@ function deleteBuild() {
   store.set("builds", userBuilds().filter((x) => x.id !== b.id));
   if ((state.presets ?? []).some((x) => x.id === b.id)) store.set("builds.hidden", [...hiddenPresets(), b.id]);
   toast(`Deleted "${b.name}"`);
+  leaveBuild();
   state.combo.build = null;
   state.combo.ui = {};
-  state.combo.result = null;
   renderCombo();
   scheduleSearch();
 }
@@ -615,9 +647,15 @@ function startNaming(mode) {
 // ---------------------------------------------------------------------------
 // Editing effects (every change is saved to the build right away)
 // ---------------------------------------------------------------------------
-function addWanted(effect) {
+function addWanted(effect, { rank, focus = true } = {}) {
   const b = state.combo.build;
   if (!b || b.wanted.some((e) => e.effectKey === effect.key)) return;
+  // Another strength of a family that is one entry: move that entry to this strength, keeping its importance
+  const same = orBetterFamily(state.gd, effect) && b.wanted.find((w) => isSameGroup(state.gd.effectByKey(w.effectKey), effect));
+  if (same) {
+    Object.assign(same, fitStacks(state.gd, { ...same, effectKey: effect.key }));
+    return comboChanged();
+  }
   // Same rules as upstream: a stackable effect replaces other levels of its group,
   // and only one "starting armament" bonus of each kind can apply.
   b.wanted = b.wanted.filter((entry) => {
@@ -626,9 +664,27 @@ function addWanted(effect) {
     if (e.startingBonus !== undefined && e.startingBonus === effect.startingBonus) return false;
     return true;
   });
-  b.wanted.push(newWanted(state.gd, effect));
+  const entry = newWanted(state.gd, effect);
+  if (rank !== undefined) entry.rank = clampRank(rank);
+  b.wanted.push(entry);
   comboChanged();
-  $("#want-picker input")?.focus(); // keep typing to add more
+  if (focus) $("#want-picker input")?.focus({ preventScroll: true }); // keep typing to add more
+}
+
+/** Makes a wanted effect one that every combo must have, or one that only counts by its importance. */
+function setRequired(entry, required) {
+  entry.minStacks = required ? Math.max(1, entry.minStacks) : 0;
+  entry.maxStacks = Math.max(entry.maxStacks, entry.minStacks);
+}
+
+/** Runs a change made inside a trait card and keeps that card where it was on screen (cards above it may come or go). */
+function keepInPlace(el, change) {
+  const { cat } = el.closest("[data-cat]").dataset;
+  const top = () => document.querySelector(`[data-cat="${CSS.escape(cat)}"]`)?.getBoundingClientRect().top;
+  const before = top();
+  change();
+  $(".editor").scrollTop += (top() ?? before) - before;
+  if (getComputedStyle($(".editor")).overflowY === "visible") window.scrollBy(0, (top() ?? before) - before);
 }
 
 function addAvoid(effect) {
@@ -639,11 +695,33 @@ function addAvoid(effect) {
   $("#avoid-picker input")?.focus();
 }
 
+function addCategory(cat) {
+  const b = state.combo.build;
+  if (!b) return;
+  b.categories ??= [];
+  if (b.categories.some((c) => c.id === cat.id)) return;
+  b.categories.push(newCategory(cat));
+  comboChanged();
+}
+
 function comboChanged({ rerender = true, search = true } = {}) {
   persistBuild();
   saveNightfarer();
   if (rerender) renderCombo();
   if (search) scheduleSearch();
+}
+
+let arrangeTimer;
+/** While an importance slider moves: reorders what was found by the new mix. Letting go searches again. */
+function rearrange() {
+  const { result, running } = state.combo;
+  if (!result?.arrange || running || arrangeTimer) return;
+  arrangeTimer = setTimeout(() => {
+    arrangeTimer = null;
+    if (state.combo.result !== result || state.combo.running) return;
+    Object.assign(result, result.arrange(state.combo.build));
+    renderComboResults();
+  }, 120);
 }
 
 let searchTimer;
@@ -652,50 +730,77 @@ function scheduleSearch() {
   searchTimer = setTimeout(runComboSearch, 150);
 }
 
+// Results already found this visit, so going back to a build (or a live save refresh that left the
+// relics as they were) shows them at once. Keyed by everything a search depends on: what the build asks
+// for (signature), the relics themselves (not the parsed objects, which a refresh replaces) and
+// which game's numbers apply. Oldest dropped first.
+const SEARCH_CACHE_SIZE = 30;
+const searchCache = new Map();
+const relicPrints = new WeakMap();
+function relicPrint(ch) {
+  if (!relicPrints.has(ch)) relicPrints.set(ch, ch.relics.map((r) => `${r.key}@${r.coordinates.join(",")}`).join("|"));
+  return relicPrints.get(ch);
+}
+const searchKey = (b) => `${/\.co2$/i.test(state.fileName ?? "") ? "mmv" : "vanilla"}\n${signature(b)}\n${relicPrint(character())}`;
+
+/** Shows a found result for the build `b` (fresh or from the cache). */
+function showFound(b, result, aims) {
+  state.combo.aims = aims;
+  state.combo.result = result;
+  state.combo.running = false;
+  state.combo.error = null;
+  if (!result.around.some((p) => p.key === state.combo.onlyAround)) state.combo.onlyAround = null;
+  for (const x of b.categories ?? []) refreshAimCard(x);
+  renderComboResults();
+}
+
+let comboRun = 0;
 async function runComboSearch() {
+  const run = ++comboRun;
   const b = state.combo.build;
-  if (!b || b.wanted.length === 0) {
+  if (!b || !wantsAnything(b)) {
     cancelSearch();
-    Object.assign(state.combo, { result: null, running: false, error: null });
+    Object.assign(state.combo, { result: null, running: false, error: null, aims: null });
     return renderComboResults();
   }
-  const selected = b.wanted.map((e) => state.gd.effectByKey(e.effectKey));
-  const vessels = nightfarer().vessels;
-  const c = character();
-  const built = buildSearch(state.gd, {
-    nightfarer: b.nightfarer,
-    selectedEffects: selected,
-    relics: c.relics.filter((r) => r.item.type === ItemType.Relic || r.item.type === ItemType.UniqueRelic),
-    deepRelics: b.includeDeep ? c.relics.filter((r) => r.item.type === ItemType.DeepRelic) : [],
-    enabledVessels: vessels,
-    selectedEntries: [
-      ...b.wanted.map((e) => ({ effectKey: e.effectKey, minStacks: e.minStacks, maxStacks: e.maxStacks, weight: wantedWeight(e), orBetter: orBetterFamily(state.gd, state.gd.effectByKey(e.effectKey)) })),
-      ...b.avoid.filter((a) => a.block).map((a) => ({ effectKey: a.effectKey, minStacks: 0, maxStacks: 0 })),
-    ],
-    avoidEntries: b.avoid.filter((a) => !a.block).map((a) => ({ effectKey: a.effectKey, penalty: avoidPenaltyForRank(a.rank) })),
-    cursePenalty: CURSE_PENALTY[b.cursePenalty]?.value ?? 0,
-  });
+  const key = searchKey(b);
+  const hit = searchCache.get(key);
+  if (hit) {
+    cancelSearch();
+    searchCache.delete(key);
+    searchCache.set(key, hit); // most recently used last
+    Object.assign(hit.result, hit.result.arrange(b), { remembered: true }); // sliders moved since may have reordered it in place
+    return showFound(b, hit.result, hit.aims);
+  }
   state.combo.running = true;
   state.combo.error = null;
   renderComboResults();
+  const current = () => { if (run !== comboRun) throw new SearchCancelled(); };
   try {
-    const res = await searchCombos(built.input);
-    state.combo.result = {
-      ms: res.ms,
-      checked: res.checked,
-      workerError: res.mainThread ? res.workerError : null,
-      highlighted: selected,
+    const data = needsCombatData(b) ? await combatReady() : null;
+    current();
+    const { aims, ...found } = await findCombos({
+      gd: state.gd, data: data || null, build: b, relics: character().relics, vessels: nightfarer().vessels,
+      situational: SITUATIONAL[b.situational]?.factor ?? 0.5,
+      cursePenalty: CURSE_PENALTY[b.cursePenalty]?.value ?? 0,
+      membersOf: (c) => activeMembers(c, b),
+      tick: async () => { await new Promise((r) => setTimeout(r)); current(); },
+      search: async (input) => { current(); const res = await searchCombos(input); current(); return res; },
+    });
+    current();
+    const result = {
+      ...found,
+      situational: b.situational,
+      nightfarer: b.nightfarer,
       entries: b.wanted.map((e) => ({ ...e, effect: state.gd.effectByKey(e.effectKey) })),
-      avoided: b.avoid.map((a) => ({ ...a, effect: state.gd.effectByKey(a.effectKey) })),
+      avoided: b.avoid.map((x) => ({ ...x, effect: state.gd.effectByKey(x.effectKey) })),
       excludeDeep: !b.includeDeep,
-      combos: res.combinations.map((combo) => ({
-        vessel: vessels[combo.vessel],
-        points: combo.points,
-        relics: combo.idx6.map((ix, slot) => (ix < 0 ? null : (slot < 3 ? built.relics : built.deepRelics)[ix])),
-      })),
     };
-    state.combo.running = false;
-    renderComboResults();
+    if (data || !needsCombatData(b)) { // without the combat numbers it needed, don't remember it
+      searchCache.set(key, { result, aims });
+      while (searchCache.size > SEARCH_CACHE_SIZE) searchCache.delete(searchCache.keys().next().value);
+    }
+    showFound(b, result, aims);
   } catch (err) {
     if (err instanceof SearchCancelled) return;
     Object.assign(state.combo, { running: false, error: err.message, result: null });
@@ -714,35 +819,69 @@ function renderCombo() {
   // while it still shows the same build) so removing or changing an effect doesn't jump to the top.
   const view = `${nf.id}:${b?.id ?? ""}`;
   const keep = [...document.querySelectorAll(".combo > section:not(.results)")].map((el, i) => (i < 2 || state.combo.view === view ? el.scrollTop : 0));
+  // Each open trait's effect list scrolls on its own too
+  const keepLists = new Map(state.combo.view === view
+    ? [...document.querySelectorAll(".category-card")].map((el) => [el.dataset.cat, el.querySelector(".members ul").scrollTop])
+    : []);
   const pageY = window.scrollY;
   state.combo.view = view;
-  $("#app").innerHTML = `<div class="combo">
-    <section>
-      <h3>I · Nightfarer</h3>
+  const folds = folded();
+  const rail = (n, title, note) => `<button type="button" class="rail" data-fold="${n}" aria-label="Show ${esc(title)}" title="Show ${esc(title)}"><span class="rail-arrow">▸</span><span class="rail-text"><b>${esc(title)}</b>${note ? ` ${esc(note)}` : ""}</span></button>`;
+  const head = (n, title) => `<h3>${title}<button type="button" class="fold-btn" data-fold="${n}" aria-label="Fold this column" title="Fold this column">◂</button></h3>`;
+  const wants = b ? b.wanted.length + (b.categories?.length ?? 0) : 0;
+  $("#app").innerHTML = `<div class="combo ${[1, 2, 3].filter((n) => folds.has(String(n))).map((n) => `fold-${n}`).join(" ")}">
+    <section class="col-1">
+      ${rail(1, "Nightfarer", nf.name)}
+      <div class="col-body">${head(1, "I · Nightfarer")}
       <div class="nf-list">${state.gd.nightfarers.map((n) => {
         const count = buildsFor(n.id).length;
         return `<label><input type="radio" name="nf" value="${n.id}" ${n.id === nf.id ? "checked" : ""}/> ${esc(n.name)}${count ? `<span class="nf-count" title="${count} build${count === 1 ? "" : "s"}">${count}</span>` : ""}</label>`;
-      }).join("")}</div>
+      }).join("")}</div></div>
     </section>
-    <section class="build-col">
-      <h3>II · Build</h3>
-      ${buildColumn(nf, b)}
+    <section class="col-2 build-col">
+      ${rail(2, "Build", b?.name ?? "")}
+      <div class="col-body">${head(2, "II · Build")}
+      ${buildColumn(nf, b)}</div>
     </section>
-    <section class="editor">
-      <h3>III · Effects</h3>
-      ${b ? effectsEditor(b) : `<div class="empty small"><strong>No build selected</strong><span>Create a ${esc(nf.name)} build to choose effects.</span></div>`}
+    <section class="col-3 editor">
+      ${rail(3, "Goals & effects", wants ? `${wants} in all` : "")}
+      <div class="col-body">${head(3, "III · Goals & effects")}
+      ${b ? effectsEditor(b) : `<div class="empty small"><strong>No build selected</strong><span>Create a ${esc(nf.name)} build to choose effects.</span></div>`}</div>
     </section>
     <section class="results" id="combo-results"></section>
   </div>`;
 
   if (b) {
-    effectPicker($("#want-picker"), { placeholder: "Add an effect you want…", getOptions: wantOptions, label: wantLabel, hint: notInRelicsHint, clearOnPick: true, onPick: addWanted });
+    effectPicker($("#want-picker"), {
+      placeholder: "Search relic effects to add…", getOptions: wantOptions, label: wantLabel, searchText: wantSearch,
+      hint: notInRelicsHint, clearOnPick: true, onPick: addWanted,
+    });
     effectPicker($("#avoid-picker"), { placeholder: "Add a curse to avoid…", getOptions: avoidOptions, hint: notInRelicsHint, clearOnPick: true, onPick: addAvoid });
   }
   renderComboResults();
+  document.querySelectorAll(".category-card").forEach((el) => { el.querySelector(".members ul").scrollTop = keepLists.get(el.dataset.cat) ?? 0; });
   document.querySelectorAll(".combo > section:not(.results)").forEach((el, i) => { el.scrollTop = keep[i] ?? 0; });
   if (keep.length) window.scrollTo(0, pageY); // narrow screens scroll the page instead of the columns
 }
+
+/** Folded columns, remembered. The Nightfarer list starts folded: its rail names who is picked. */
+const folded = () => new Set(store.get("combo.folded", ["1"]));
+function toggleFold(which) {
+  const now = folded();
+  const all = ["1", "2", "3"];
+  if (which === "all") {
+    const full = all.every((n) => now.has(n));
+    now.clear();
+    if (full) now.add("1"); else all.forEach((n) => now.add(n));
+  } else if (!now.delete(which)) now.add(which);
+  store.set("combo.folded", [...now]);
+  for (const n of all) $(".combo")?.classList.toggle(`fold-${n}`, now.has(n));
+  const btn = $("[data-fold=all]");
+  if (btn) btn.textContent = foldAllLabel();
+}
+const foldAllLabel = () => (["1", "2", "3"].every((n) => folded().has(n)) ? "◨ Show build" : "⛶ Full width");
+const showRelics = () => (state.combo.showRelics ??= store.get("combo.showRelics", true));
+const relicsLabel = () => (showRelics() ? "Hide relics" : "Show relics");
 
 const nameForm = (value, label) => `<div class="name-row">
   <input class="text-input plain" data-build-name value="${esc(value)}" placeholder="Build name" maxlength="80" />
@@ -781,64 +920,215 @@ function buildColumn(nf, b) {
     ${dup}${actions}${options}`;
 }
 
+/** Is a foldable editor section open? As last left, else the given default (open only while it is of use). */
+const edOpen = (name, fallback) => state.combo.edOpen?.[name] ?? fallback;
 function effectsEditor(b) {
   const nameOf = (k) => state.gd.effectByKey(k).name;
-  const order = (x, y) =>
-    (y.minStacks > 0) - (x.minStacks > 0) || (x.minStacks > 0 ? 0 : x.rank - y.rank) || nameOf(x.effectKey).localeCompare(nameOf(y.effectKey));
+  // One list, most important first (required = 0): goals and single effects side by side, goals first on ties. Cards then stay
+  // where they are while their sliders move; new ones join at the end.
+  const place = (entry) => (entry.minStacks > 0 ? 0 : entry.rank);
+  const order = (x, y) => place(x) - place(y) || nameOf(x.effectKey).localeCompare(nameOf(y.effectKey));
+  const cards = (b.categories ?? []).map((c) => ({ key: `goal ${c.id}`, at: c.rank, html: categoryCard(c) }));
   // Strengths of a per-strength family share one card, placed by its most important strength
-  const cards = [];
-  const familyCards = new Map();
+  const familyCards = new Set();
   for (const entry of [...b.wanted].sort(order)) {
     const e = state.gd.effectByKey(entry.effectKey);
-    if (!perStrength(state.gd, e)) { cards.push(wantedRow(entry)); continue; }
+    if (!perStrength(state.gd, e)) { cards.push({ key: `effect ${entry.effectKey}`, at: place(entry), html: wantedRow(entry) }); continue; }
     if (familyCards.has(e.group)) continue;
-    familyCards.set(e.group, true);
-    cards.push(familyCard(e));
+    familyCards.add(e.group);
+    cards.push({ key: `family ${e.group}`, at: place(entry), html: familyCard(e) });
   }
+  cards.sort((x, y) => x.at - y.at);
+  if (state.combo.cardOrder?.build !== b.id) state.combo.cardOrder = { build: b.id, keys: cards.map((c) => c.key) };
+  const { keys } = state.combo.cardOrder;
+  for (const c of cards) if (!keys.includes(c.key)) keys.push(c.key);
+  cards.sort((x, y) => keys.indexOf(x.key) - keys.indexOf(y.key));
   const avoid = [...b.avoid].sort((x, y) =>
     y.block - x.block || (x.block ? 0 : x.rank - y.rank) || nameOf(x.effectKey).localeCompare(nameOf(y.effectKey)));
   const required = b.wanted.filter((e) => e.minStacks > 0).length;
   const blocked = b.avoid.filter((a) => a.block).length;
+  const cats = b.categories ?? [];
+  const count = [
+    cats.length && `${cats.length} goal${cats.length === 1 ? "" : "s"}`,
+    b.wanted.length && `${b.wanted.length} effect${b.wanted.length === 1 ? "" : "s"}${required ? ` (${required} required)` : ""}`,
+  ].filter(Boolean).join(" · ");
+  const situational = cats.length ? `<div class="opt-row" title="Effects that only work in some situations: after defeating an invader, against afflicted enemies, while a buff is up …">
+      <span>Situational boosts</span>
+      <div class="segmented small">${Object.entries(SITUATIONAL).map(([k, v]) => `<button type="button" data-situational="${k}" aria-pressed="${(b.situational ?? "half") === k}" title="${esc(v.title)}">${v.label}</button>`).join("")}</div>
+    </div>` : "";
   return `
-    <div class="ed-block">
-      <h4 class="ed-title">Wanted <small>${b.wanted.length ? `${required} required · ${b.wanted.length - required} ranked` : "none yet"}</small></h4>
+    <div class="ed-block wanted-block">
       <div id="want-picker"></div>
-      ${b.wanted.length
-        ? `<ul class="picked">${cards.join("")}</ul>`
-        : `<p class="muted fine ed-help">Add the effects this build is after. Must-haves are <b>Required</b>; the rest are ranked from 1 (most important) to 12.</p>`}
+      <h4 class="ed-title">What the build is made of <small>${count || "nothing yet"}</small></h4>
+      <div data-make-up>${makeUp(b)}</div>
+      ${situational}
+      ${cards.length
+        ? `<ul class="picked">${cards.map((c) => c.html).join("")}</ul>`
+        : `<p class="muted fine ed-help">Pick goals below (DPS, Max HP, Ult spam …) or search for a relic effect above, and set how important each is with its slider. Results are ordered by how well they match that mix. A damage goal finds the weapon, skill or spell that ends up strongest with your relics; other goals count every relic effect that adds to them by its real strength. An <b>effect</b> has its own importance, even when a goal covers it too.</p>`}
     </div>
-    <div class="ed-block avoid-block">
-      <h4 class="ed-title">Avoid <small>${b.avoid.length ? `${blocked} blocked · ${b.avoid.length - blocked} ranked` : "none yet"}</small></h4>
+    <details class="ed-block traits-block" data-ed="traits" ${edOpen("traits", !cards.length) ? "open" : ""}>
+      <summary class="ed-title">${cards.length ? "Add another goal" : "What is this build about?"} <small>damage, big hits, ult spam, pots, tank …</small></summary>
+      ${cards.length ? "" : playstyles(b)}
+      ${traitBoard(b)}
+    </details>
+    <details class="ed-block avoid-block" data-ed="avoid" ${edOpen("avoid", b.avoid.length > 0) ? "open" : ""}>
+      <summary class="ed-title">Avoid <small>${b.avoid.length ? `${blocked} blocked · ${b.avoid.length - blocked} ranked` : "none yet"}</small></summary>
       <div id="avoid-picker"></div>
       ${b.avoid.length
         ? `<ul class="avoid-list">${avoid.map(avoidRow).join("")}</ul>`
-        : `<p class="muted fine ed-help"><b>Block</b> a curse to rule out every relic that carries it, or give it a priority so it only counts against a combo.</p>`}
+        : `<p class="muted fine ed-help"><b>Block</b> a curse to rule out every relic that carries it, or set how much it counts against a combo.</p>`}
       <div class="opt-row" title="How much curses that are not on this list count against a combo">
         <span>Other curses</span>
         <div class="segmented small">${Object.entries(CURSE_PENALTY).map(([k, v]) => `<button type="button" data-curse="${k}" aria-pressed="${b.cursePenalty === k}">${v.label}</button>`).join("")}</div>
       </div>
       ${b.includeDeep ? "" : `<p class="muted fine">Deep relic slots are off, so no curses can show up.</p>`}
-    </div>`;
+    </details>`;
 }
 
-function priorityControl(entry) {
+/** A slider for how important something is. `attr`: what it belongs to; `note`: what that comes to, shown next to it. */
+function slider(attr, rank, label, note = "") {
+  const at = importanceOf(rank);
+  return `<input type="range" class="imp" min="1" max="${MAX_RANK}" step="1" value="${at}" ${attr} style="--at:${((at - 1) / (MAX_RANK - 1)) * 100}%" aria-label="${esc(label)}" aria-valuetext="${at} of ${MAX_RANK}" />${note === null ? "" : `<output class="imp-note">${note}</output>`}`;
+}
+
+/** Each goal's part of the build: its importance among all goals. */
+function goalParts(b) {
+  const cats = (b.categories ?? []).filter((c) => categoryById(c.id));
+  const total = cats.reduce((x, c) => x + weightForRank(c.rank), 0);
+  return new Map(cats.map((c) => [c.id, weightForRank(c.rank) / total]));
+}
+const percent = (x) => `${Math.round(x * 100)}%`;
+/** The bar that shows what the build is made of, biggest part first. */
+function makeUp(b) {
+  const parts = [...goalParts(b)].sort((x, y) => y[1] - x[1]);
+  if (!parts.length) return "";
+  return `<div class="make-up" role="img" aria-label="${esc(parts.map(([id, x]) => `${categoryById(id).name} ${percent(x)}`).join(", "))}">${parts.map(([id, x], i) => `<span style="flex:${x} 1 0;--shade:${Math.max(18, 62 - i * 13)}%" title="${esc(categoryById(id).name)}: ${percent(x)} of the goals"><em>${esc(categoryById(id).name)}</em> <b>${percent(x)}</b></span>`).join("")}</div>`;
+}
+/** What a single effect's slider comes to: how much of the main goal it is worth giving up for it. */
+function effectNote(entry) {
+  if (entry.minStacks > 0) return "in every combo";
+  const main = [...(state.combo.build.categories ?? [])].filter((c) => categoryById(c.id)).sort((x, y) => x.rank - y.rank)[0];
+  if (!main) return "";
+  const worth = weightForRank(entry.rank) / weightForRank(main.rank);
+  const { name } = categoryById(main.id);
+  return sliceOf(main.id) && !sliceOf(main.id).items
+    ? `worth about ${Math.max(1, Math.round((1.05 ** worth - 1) * 100))}% ${esc(name)}`
+    : `worth about ${Math.round(worth * 10) / 10} ${esc(name)} effect${worth === 1 ? "" : "s"}`;
+}
+/** Redraws what depends on the sliders, in place (a slider being dragged must stay where it is). */
+function refreshImportance() {
+  const b = state.combo.build;
+  const bar = $("[data-make-up]");
+  if (bar) bar.innerHTML = makeUp(b);
+  const parts = goalParts(b);
+  for (const el of document.querySelectorAll(".category-card")) el.querySelector(".imp-note").textContent = percent(parts.get(el.dataset.cat) ?? 0);
+  for (const el of document.querySelectorAll("[data-entry] .imp-note")) el.innerHTML = effectNote(b.wanted.find((w) => w.effectKey === Number(el.closest("[data-entry]").dataset.entry)));
+}
+
+const mustButton = (attr, on) => `<button type="button" class="must" ${attr} aria-pressed="${on}" title="${on ? "Every combo has this. Click to only count it by importance" : "Only show combos that have this"}">Must have</button>`;
+function effectControl(entry) {
   const required = entry.minStacks > 0;
-  const options = [`<option value="req" ${required ? "selected" : ""}>Required</option>`,
-    ...RANKS.map((r) => `<option value="${r}" ${!required && r === entry.rank ? "selected" : ""}>${rankName(r)}</option>`)].join("");
-  const lit = required ? MAX_RANK : MAX_RANK + 1 - entry.rank;
-  const pips = Array.from({ length: MAX_RANK }, (_, i) => `<i class="${i < lit ? "on" : ""}"></i>`).join("");
-  const title = required ? "Every combo must include this" : `Scores ×${weightForRank(entry.rank)} (1 is ×3 … 12 is ×0.25)`;
-  return `<div class="opt-row prio">
-    <span>Priority</span>
-    <select class="rank-select${required ? " is-required" : ""}" data-want-rank aria-label="Priority: Required, or 1 (highest) to 12">${options}</select>
-    <span class="pips${required ? " req" : ""}" title="${title}">${pips}</span>
-    ${stackTag(state.gd.effectByKey(entry.effectKey))}
+  const e = state.gd.effectByKey(entry.effectKey);
+  return `<div class="prio"><div class="imp-row">
+      ${required ? `<output class="imp-note wide">in every combo</output>` : slider("data-want-imp", entry.rank, `Importance of ${wantLabel(e)}`, effectNote(entry))}
+      ${mustButton("data-want-must", required)}
+    </div>${stackTag(e)}</div>`;
+}
+
+/** Ways to play the Nightfarer that a new build can start from. */
+function playstyles(b) {
+  const list = archetypesOf(b.nightfarer);
+  const chip = (a, i) => `<button type="button" class="trait-chip style" data-style="${i}" title="${esc(a.goals.map(([id, rank]) => `${categoryById(id).name}, importance ${importanceOf(rank)} of ${MAX_RANK}`).join("\n"))}">${esc(a.name)}</button>`;
+  const row = (title, shared) => `<div class="trait-sec"><span class="sec">${esc(title)}</span><div class="chips">${list.map((a, i) => (Boolean(a.shared) === shared ? chip(a, i) : "")).join("")}</div></div>`;
+  return `<div class="styles">${row(`Ways to play ${nightfarer().name}`, false)}${row("For any Nightfarer", true)}<p class="muted fine">Fills in the goals; change them as you like.</p></div>`;
+}
+
+/** Every trait not yet wanted, by section, as buttons. Traits none of your relics have are dimmed. */
+function traitBoard(b) {
+  const chosen = new Set((b.categories ?? []).map((c) => c.id));
+  const filter = (state.combo.traitFilter ?? "").trim().toLowerCase();
+  const sections = new Map();
+  for (const cat of CATEGORIES) {
+    if (chosen.has(cat.id)) continue;
+    const all = categoryMembers(cat);
+    if (!all.length) continue;
+    const own = all.filter(inRelics).length;
+    const hidden = filter && !`${cat.name} ${cat.also ?? ""} ${cat.section}`.toLowerCase().includes(filter);
+    const chip = `<button type="button" class="trait-chip${own ? "" : " none"}" data-add-cat="${esc(cat.id)}" data-search="${esc(`${cat.name} ${cat.also ?? ""} ${cat.section}`.toLowerCase())}"${hidden ? " hidden" : ""} title="${all.length} effects, ${own} on your relics">+ ${esc(cat.name)}<span class="n">${own}</span></button>`;
+    if (!sections.has(cat.section)) sections.set(cat.section, []);
+    sections.get(cat.section).push(chip);
+  }
+  return `<div class="trait-board">
+    <input type="search" class="text-input trait-filter" data-trait-filter placeholder="Find a goal (fire, bleed, ult, pots, katana…)" value="${esc(state.combo.traitFilter ?? "")}" autocomplete="off" spellcheck="false" />
+    ${[...sections].map(([name, chips]) => `<div class="trait-sec"><span class="sec">${esc(name)}</span><div class="chips">${chips.join("")}</div></div>`).join("")}
   </div>`;
 }
 
-const RANK_OPTIONS = (selected) => RANKS.map((r) => `<option value="${r}" ${r === selected ? "selected" : ""}>${rankName(r)}</option>`).join("");
+/** What a damage trait is built around: an attack picked by hand, or what was found. */
+function aimText(c) {
+  if (c.target) return `Built for <b>${esc(c.target.name)}</b> <button type="button" class="btn btn-ghost" data-unaim="${esc(c.id)}">Anything suitable instead</button>`;
+  const names = [...new Set((state.combo.result?.combos ?? []).map((x) => x.targets?.get(c.id)?.label).filter(Boolean))];
+  if (!names.length) return c.id === "attack" ? `Built for whatever ends up strongest` : "Built for the best attacks it covers";
+  return `Built for <b>${names.slice(0, 3).map(esc).join("</b>, <b>")}</b>${names.length > 3 ? ` and ${names.length - 3} more` : ""}`;
+}
+/** After a search, redraws a damage trait's card in place (its list depends on the attack found). */
+function refreshAimCard(c) {
+  const el = document.querySelector(`.category-card[data-cat="${CSS.escape(c.id)}"]`);
+  if (!el || !sliceOf(c.id)) return;
+  const at = el.querySelector(".members ul").scrollTop;
+  const fresh = document.createElement("ul");
+  fresh.innerHTML = categoryCard(c);
+  el.replaceWith(fresh.firstElementChild);
+  const now = document.querySelector(`.category-card[data-cat="${CSS.escape(c.id)}"] .members ul`);
+  if (now) now.scrollTop = at;
+}
 
-/** One card for a family whose strengths each add up but never stack with themselves: a priority per strength. */
+/** A goal: its importance, and its member effects (owned first, strongest first) to untick. */
+function categoryCard(c) {
+  const cat = categoryById(c.id);
+  if (!cat) return "";
+  const aim = sliceOf(c.id) ? state.combo.aims?.get(c.id) : null;
+  // A damage trait lists what really changes its attack; the rest of its name-matched effects do nothing for it
+  const all = aim ? [...aim.strengths.keys()].filter(usableHere) : categoryMembers(cat);
+  const avoided = new Set(state.combo.build.avoid.map((a) => a.effectKey));
+  const ownRank = ownPriorities(state.gd, state.combo.build.wanted);
+  const on = all.filter((e) => !c.exclude.includes(e.key) && !avoided.has(e.key) && !ownRank.has(e.key));
+  const apart = all.filter((e) => ownRank.has(e.key)).length;
+  const own = on.filter(inRelics).length;
+  const strength = (e) => (aim ? aim.strengths.get(e) : memberStrength(cat, e) ?? 1);
+  const sorted = [...all].sort((x, y) => inRelics(y) - inRelics(x) || strength(y) - strength(x) || x.name.localeCompare(y.name, undefined, { numeric: true }));
+  const rows = sorted.map((e) => {
+    const val = aim ? signed(1.05 ** aim.strengths.get(e)) : memberValueText(cat, e);
+    const sit = effectValue(e)?.cond;
+    const isAvoided = avoided.has(e.key);
+    const entry = ownRank.get(e.key);
+    const mine = entry
+      ? `<button type="button" class="own-btn on" data-with-trait="${e.key}" title="It has its own importance${entry.effectKey !== e.key ? ` (from ${esc(wantLabel(state.gd.effectByKey(entry.effectKey)))})` : ""}: count it with the goal again" aria-label="Count ${esc(e.name)} with the goal again">↩</button>`
+      : isAvoided ? "" : `<button type="button" class="own-btn" data-own-effect="${e.key}" title="Give it its own importance, outside this goal" aria-label="Give ${esc(e.name)} its own importance">+</button>`;
+    return `<li class="${inRelics(e) ? "own" : "dim"}${entry ? " apart" : ""}">
+      <label title="${esc(e.name)}${inRelics(e) ? "" : " (not on your relics)"}${isAvoided ? " (on your Avoid list)" : ""}">
+        ${entry ? `<span class="mark" title="Has its own importance">◆</span>` : `<input type="checkbox" data-cat-member="${e.key}" ${c.exclude.includes(e.key) || isAvoided ? "" : "checked"} ${isAvoided ? "disabled" : ""}/>`}
+        <span class="mname">${esc(e.name)}</span>
+      </label>
+      ${val ? `<span class="mval${sit ? " sit" : ""}${aim && aim.strengths.get(e) < 0 ? " worse" : ""}" title="${sit ? "Situational: only works in some situations" : "Always on"}">${esc(val)}${sit ? " · sit." : ""}</span>` : `<span class="mval none" title="Strength unknown: counts like a typical effect">—</span>`}
+      ${mine}
+    </li>`;
+  }).join("");
+  const open = state.combo.openCats?.has(c.id);
+  const valued = aim ? !aim.rows.length ? `what each adds to max ${unitOf(aim.metric)}` : `what each adds to ${esc(aim.rows.length > 1 ? aim.label.replace(" in general", "").toLowerCase() : aim.label)}${{ poise: " (poise damage)", best: " (biggest hit)", sustained: " (over a fight)", burst: " (whole combo)", perFp: " (per FP)" }[sliceOf(c.id).metric] ?? ""}` : cat.dim ? `weighed by ${DIMENSIONS[cat.dim].label}` : categoryMembers(cat).some((e) => effectValue(e)?.worth?.[cat.id] !== undefined) ? "weighed by how much each gives (estimated)" : "each counts the same";
+  return `<li class="category-card" data-cat="${esc(c.id)}">
+    <div class="row"><span class="name">▣ ${esc(cat.name)}</span><span class="note cat">goal</span><button class="icon-btn" data-remove-cat="${esc(c.id)}" aria-label="Remove ${esc(cat.name)}">✕</button></div>
+    <div class="imp-row">${slider("data-cat-imp", c.rank, `Importance of ${cat.name}`, percent(goalParts(state.combo.build).get(c.id) ?? 0))}</div>
+    ${sliceOf(c.id) && !sliceOf(c.id).vital ? `<div class="aim" data-aim>${aimText(c)}</div>` : ""}
+    <details class="members"${open ? " open" : ""} data-cat-details>
+      <summary>${on.length} of ${all.length} effects${apart ? ` · ${apart} on their own` : ""} · ${own} on your relics <span class="muted">· ${valued}</span></summary>
+      <div class="member-actions"><button type="button" class="btn btn-ghost" data-cat-all="1">All</button><button type="button" class="btn btn-ghost" data-cat-all="own">Only mine</button><button type="button" class="btn btn-ghost" data-cat-all="0">None</button></div>
+      <ul>${rows}</ul>
+    </details>
+  </li>`;
+}
+
+/** One card for a family whose strengths each add up but never stack with themselves: an importance per strength. */
 function familyCard(effect) {
   const family = familyOf(state.gd, effect);
   const b = state.combo.build;
@@ -846,23 +1136,17 @@ function familyCard(effect) {
   const anyRequired = family.some((m) => b.wanted.some((w) => w.effectKey === m.key && w.minStacks > 0));
   const rows = family.map((m) => {
     const entry = b.wanted.find((w) => w.effectKey === m.key);
-    const value = !entry ? "" : entry.minStacks > 0 ? "req" : String(entry.rank);
-    const lit = !entry ? 0 : entry.minStacks > 0 ? MAX_RANK : MAX_RANK + 1 - entry.rank;
-    const pips = Array.from({ length: MAX_RANK }, (_, i) => `<i class="${i < lit ? "on" : ""}"></i>`).join("");
-    return `<div class="level-row${entry ? "" : " off"}${value === "req" ? " required" : ""}" data-level="${m.key}">
+    const must = entry?.minStacks > 0;
+    return `<div class="level-row${entry ? "" : " off"}${must ? " required" : ""}" data-level="${m.key}">
       <span class="tick${inRelics(m) ? " own" : ""}" title="${esc(m.name)}${inRelics(m) ? "" : " (not on your relics)"}">${strengthTick(m)}</span>
-      <select class="rank-select${value === "req" ? " is-required" : ""}" data-level-rank aria-label="Priority for ${esc(m.name)}">
-        <option value="" ${value === "" ? "selected" : ""}>—</option>
-        <option value="req" ${value === "req" ? "selected" : ""}>Required</option>
-        ${RANK_OPTIONS(entry && value !== "req" ? entry.rank : -1)}
-      </select>
-      <span class="pips${value === "req" ? " req" : ""}">${pips}</span>
+      ${!entry ? `<button type="button" class="btn btn-ghost" data-level-on>Count it too</button>`
+        : `${must ? `<output class="imp-note wide">in every combo</output>` : slider("data-level-imp", entry.rank, `Importance of ${m.name}`, null)}${mustButton("data-level-must", must)}<button type="button" class="icon-btn" data-level-off aria-label="Leave out ${esc(m.name)}">✕</button>`}
     </div>`;
   }).join("");
   const missing = family.some(inRelics) ? "" : `<span class="note" title="None of ${esc(character().name)}'s relics have this">not owned</span>`;
   return `<li class="family${anyRequired ? " required" : ""}" data-family="${effect.group}">
-    <div class="row"><span class="name">${esc(name)}</span>${missing}<button class="icon-btn" data-remove-family="${effect.group}" aria-label="Remove ${esc(name)}">✕</button></div>
-    <div class="opt-row"><span>Priority per strength</span><span class="stack-tag" title="Each strength is its own bonus: different strengths add up, a second copy of the same one does nothing">strengths stack</span></div>
+    <div class="row"><span class="name">◆ ${esc(name)}</span><span class="note">effect</span>${missing}<button class="icon-btn" data-remove-family="${effect.group}" aria-label="Remove ${esc(name)}">✕</button></div>
+    <div class="opt-row"><span>Importance per strength</span><span class="stack-tag" title="Each strength is its own bonus: different strengths add up, a second copy of the same one does nothing">strengths stack</span></div>
     <div class="level-rows">${rows}</div>
   </li>`;
 }
@@ -871,8 +1155,8 @@ function wantedRow(entry) {
   const e = state.gd.effectByKey(entry.effectKey);
   const missing = owned(e) ? "" : `<span class="note" title="None of ${esc(character().name)}'s relics have this">not owned</span>`;
   return `<li data-entry="${e.key}" class="${entry.minStacks > 0 ? "required" : ""}">
-    <div class="row"><span class="name">${esc(wantLabel(e))}</span>${missing}<button class="icon-btn" data-remove="${e.key}" aria-label="Remove ${esc(e.name)}">✕</button></div>
-    ${priorityControl(entry)}
+    <div class="row"><span class="name">◆ ${esc(wantLabel(e))}</span><span class="note">effect</span>${missing}<button class="icon-btn" data-remove="${e.key}" aria-label="Remove ${esc(e.name)}">✕</button></div>
+    ${effectControl(entry)}
     ${orBetterFamily(state.gd, e) ? strengthControl(e) : ""}
     ${stackRule(e).count ? stackRange(entry, e) : ""}
   </li>`;
@@ -919,13 +1203,15 @@ function stackRange(entry, e) {
 
 function avoidRow(a) {
   const e = state.gd.effectByKey(a.effectKey);
-  const options = [`<option value="block" ${a.block ? "selected" : ""}>Block</option>`,
-    ...RANKS.map((r) => `<option value="${r}" ${!a.block && r === a.rank ? "selected" : ""}>Avoid · ${rankName(r)}</option>`)].join("");
-  const title = a.block ? "Blocked: relics with this are never used" : `Avoided: each copy costs ${avoidPenaltyForRank(a.rank)} points`;
+  const capped = !a.block && a.max > 0;
+  const title = a.block ? "Blocked: relics with this are never used" : `Counts against a combo, once per copy${capped ? `; never more than ${a.max}` : ""}`;
+  // A cap only means something for curses whose copies add up (one that doesn't stack counts once anyway)
+  const cap = !a.block && e.stacks
+    ? `<button type="button" class="must" data-avoid-cap aria-pressed="${capped}" title="${capped ? "At most one copy. Click to allow any number" : "Allow at most one copy in a combo"}">Max 1</button>` : "";
   return `<li data-avoid="${e.key}" class="${a.block ? "blocked" : "soft"}" title="${esc(title)}">
     <span class="mark" aria-hidden="true">${a.block ? "⊘" : "▽"}</span>
     <span class="name${e.type === EffectType.Debuff ? " curse" : ""}">${esc(e.name)}</span>
-    <select class="rank-select" data-avoid-rank aria-label="How strongly to avoid ${esc(e.name)}">${options}</select>
+    <span class="avoid-how">${a.block ? "" : slider("data-avoid-imp", a.rank, `How much to avoid ${e.name}`, null)}${cap}<button type="button" class="must" data-avoid-block aria-pressed="${a.block}" title="${a.block ? "Never used. Click to only count it against combos" : "Never use relics with this"}">Block</button></span>
     <button class="icon-btn" data-remove-avoid="${e.key}" aria-label="Stop avoiding ${esc(e.name)}">✕</button>
   </li>`;
 }
@@ -970,16 +1256,16 @@ function renderComboResults() {
   if (!el) return;
   const b = state.combo.build;
   const { result, running, error } = state.combo;
-  let html = "<h3>IV · Results</h3>";
+  let html = `<h3>IV · Results<button type="button" class="btn btn-ghost fold-all" data-fold="all">${foldAllLabel()}</button></h3>`;
   if (!b) {
     html += `<p class="muted">Pick or create a build.</p>`;
-  } else if (b.wanted.length === 0) {
-    html += `<p class="muted">Results appear here as soon as the build wants an effect.</p>`;
+  } else if (!wantsAnything(b)) {
+    html += `<p class="muted">Results appear here as soon as the build has a goal or an effect.</p>`;
   } else {
     html += `<div class="progress ${running ? "running" : ""}"><div></div></div>`;
     if (error) html += `<div class="error-box">Search failed: ${esc(error)} ${debugButton}</div>`;
     if (result && !running) {
-      html += `<p class="muted">Checked ${result.checked.toLocaleString()} combinations in ${result.ms.toLocaleString()} ms.</p>`;
+      html += `<p class="muted">Checked ${result.checked.toLocaleString()} combinations in ${result.ms.toLocaleString()} ms${result.remembered ? " (found earlier this visit, nothing changed since)" : ""}.</p>`;
       if (result.workerError) html += `<p class="muted">Ran without background workers (${esc(result.workerError)}). ${debugButton}</p>`;
     } else if (running) {
       html += `<p class="rs-loading stone">Loading - please wait.</p>`;
@@ -987,10 +1273,309 @@ function renderComboResults() {
     if (result) {
       html += result.combos.length === 0
         ? `<div class="empty"><strong>No combination found</strong><span>None of your relics can satisfy every requirement at once. Make an effect optional, loosen a stack range, or unblock a curse.</span></div>`
-        : `<p>Showing the best ${result.combos.length} combos</p>` + result.combos.map((combo, i) => comboCard(combo, i, result)).join("");
+        : `${combatData() ? perfBar(combatData()) : ""}${aroundBar(result)}` + result.combos.map((combo, i) => (shownAround(combo, result) ? comboCard(combo, i, result) : "")).join("");
     }
   }
+  const focused = document.activeElement?.matches?.("[data-perf-text]") ? document.activeElement.selectionStart : null;
   el.innerHTML = html;
+  if (focused !== null) { const t = $("[data-perf-text]"); t?.focus({ preventScroll: true }); t?.setSelectionRange(focused, focused); }
+  fillPerf();
+}
+
+// ---------------------------------------------------------------------------
+// What a build can do at level 15 (combat.js): one filter for every result, the best attacks on each card
+// ---------------------------------------------------------------------------
+const PERF_DEFAULTS = { kind: "all", element: "all", type: "all", text: "" };
+// Not remembered: an old filter would hide another build's best attacks
+const perfFilter = () => {
+  state.combo.perf ??= { ...PERF_DEFAULTS };
+  return state.combo.perf;
+};
+/** Another build or Nightfarer: drop everything that belongs to the one before, a search under way included. */
+function leaveBuild() {
+  comboRun++;
+  cancelSearch();
+  Object.assign(state.combo, { result: null, running: false, error: null, aims: null, onlyAround: null, perfOpen: null, perfDetail: null, cardOrder: null });
+  state.combo.perf = { ...PERF_DEFAULTS };
+}
+const PERF_ROWS = 30;
+
+/** Game numbers for the open save: the MMV ones for a modded save. null until loaded, false when missing. */
+function combatData() {
+  const which = /\.co2$/i.test(state.fileName ?? "") ? "mmv" : "vanilla";
+  state.combat ??= {};
+  if (state.combat[which] === undefined) combatReady().then(() => renderComboResults());
+  return state.combat[which];
+}
+/** The same, as a promise. */
+function combatReady() {
+  const which = /\.co2$/i.test(state.fileName ?? "") ? "mmv" : "vanilla";
+  state.combat ??= {};
+  state.combatLoading ??= {};
+  const load = (name) => fetch(`data/combat-${name}.json`).then((r) => (r.ok ? r.json() : null), () => null);
+  if (!state.combatLoading[which]) {
+    state.combat[which] = null;
+    state.combatLoading[which] = load(which).then(async (d) => (state.combat[which] = d ?? (which === "mmv" ? await load("vanilla") : null) ?? false));
+  }
+  return state.combatLoading[which];
+}
+
+/** Icons and descriptions from the game (scripts/extract-art.py), kept out of the repo. null until loaded, false when absent. */
+function localText() {
+  const which = /\.co2$/i.test(state.fileName ?? "") ? "mmv" : "vanilla";
+  state.localText ??= {};
+  if (state.localText[which] === undefined) {
+    state.localText[which] = null;
+    fetch(`local/text-${which}.json`).then((r) => (r.ok ? r.json() : false), () => false).then((t) => {
+      state.localText[which] = t;
+      if (t) fillPerf();
+    });
+  }
+  return state.localText[which];
+}
+const KIND_MARK = { weapon: "⚔", skill: "✦", sorcery: "✧", incantation: "☼" };
+const icon = (id, kind, cls = "") => `<span class="picon ${cls}">${localText() && id ? `<img data-icon src="local/icons/item-${id}.png" alt="" loading="lazy" />` : ""}<i>${KIND_MARK[kind] ?? "◆"}</i></span>`;
+const effectIcon = (data, id) => (localText() && data.effectIcons?.[id] ? `<img data-icon class="eicon" src="local/icons/status-${data.effectIcons[id]}.png" alt="" loading="lazy" />` : `<span class="eicon">◆</span>`);
+
+/** Every attack's damage with no relics at all, to show what the relics add. */
+function bareDamage(data, nf) {
+  state.bareDamage ??= new Map();
+  const key = `${data.source}|${nf}`;
+  if (!state.bareDamage.has(key)) state.bareDamage.set(key, new Map(attackRows(state.gd, data, nf, [], 0).rows.map((r) => [r.id, r.damage])));
+  return state.bareDamage.get(key);
+}
+
+/** A combo's relic effects: the game's id, the effect and the relic it is on. */
+const comboEffects = (combo, result) => combo.relics.flatMap((r, slot) => (!r || (slot >= 3 && result.excludeDeep) ? [] : r.effects.flat().map((effect, i) => ({ id: r.effectIds[i], effect, source: r }))));
+
+/**
+ * What to list on each combo: one list per group of goals that the same attacks serve, judged by those goals together, and the
+ * strongest attacks when no goal is about attacks. [{ id, title, cats, metrics, goals | metric }]
+ */
+function attackLists(result) {
+  const cats = state.combo.build?.categories ?? [];
+  const lists = [];
+  for (const ids of result.groups) {
+    const mine = ids.map((id) => cats.find((c) => c.id === id)).filter((c) => c && sliceOf(c.id) && !sliceOf(c.id).items).sort((x, y) => x.rank - y.rank);
+    if (!mine.length) continue;
+    lists.push({
+      id: JSON.stringify(mine.map((c) => [c.id, c.rank])), title: `Best attacks: ${mine.map((c) => categoryById(c.id).name).join(" + ")}`, cats: mine,
+      metrics: mine.map((c) => sliceOf(c.id).metric),
+      goals: mine.map((c) => { const slice = sliceOf(c.id); return { fits: (r) => inSlice(slice, r), value: METRICS[slice.metric].value, weight: weightForRank(c.rank) }; }),
+    });
+  }
+  if (!lists.length) lists.push({ id: "dps", title: "Strongest attacks", cats: [], metrics: ["dps"], metric: "dps" });
+  if (cats.some((c) => c.id === "guard")) lists.push({ id: "guard", title: "Best to block with", cats: [], metrics: ["guard"], metric: "guard" });
+  return lists;
+}
+
+const perfCache = new Map(); // same relic effects, same numbers: many combos differ only by vessel
+/** The best attacks of a combo under the current filter: { lists: [{ ...list, rows }], stats }. */
+function comboPerf(combo, result, data) {
+  const effects = comboEffects(combo, result);
+  const filter = perfFilter();
+  const situational = SITUATIONAL[result.situational]?.factor ?? 0.5;
+  const lists = attackLists(result);
+  const key = JSON.stringify([data.source, result.nightfarer, situational, filter, lists.map((l) => l.id), effects.map((e) => e.id).sort((x, y) => x - y)]);
+  let perf = perfCache.get(key);
+  if (!perf) {
+    const { rows, stats } = attackRows(state.gd, data, result.nightfarer, effects, situational);
+    perf = { lists: lists.map((l) => ({ ...l, rows: rankRows(rows, { ...filter, goals: l.goals, metric: l.metric }, PERF_ROWS) })), stats };
+    if (perfCache.size > 400) perfCache.clear();
+    perfCache.set(key, perf);
+  }
+  return perf;
+}
+
+const perfNumber = (v) => (v >= 100 ? Math.round(v).toLocaleString() : v >= 10 ? v.toFixed(1).replace(/\.0$/, "") : v.toFixed(2).replace(/\.?0+$/, ""));
+
+const times = (x) => `×${x.toFixed(2).replace(/0$/, "")}`;
+const signed = (x) => `${x >= 1 ? "+" : "−"}${Math.abs((x - 1) * 100).toFixed(1).replace(/\.0$/, "")}%`;
+const elementText = (elements, total) => elements.map((v, e) => [v, e]).filter(([v]) => v > total * 0.02).sort((x, y) => y[0] - x[0])
+  .map(([v, e]) => `<span class="el el${e}">${perfNumber(v)} ${ELEMENT_NAMES[e].toLowerCase()}</span>`).join(" ");
+
+function perfRow(r, i, list, combo, comboIndex, result, data) {
+  const has = (metric) => list.metrics.includes(metric);
+  const details = r.key === "guard"
+    ? ["physical", "magic", "fire", "lightning", "holy"].map((n, e) => `${n} ${perfNumber(r.negation[e])}%`)
+    : [
+      !has("dps") && !NO_RATE.has(r.key) && `${perfNumber(r.dps)} DPS`,
+      !has("burst") && `${perfNumber(r.damage)} damage${r.swings > 1 ? ` in ${r.swings} swings` : ""}`,
+      r.key === "stance" ? "from a stance" : `${r.time.toFixed(2)}s`,
+      r.poise > 0 && `${perfNumber(r.poise)} poise`,
+      has("sustained") && r.fp > 0 && r.sustained < r.dps * 0.999 && "FP runs out",
+      r.buildup > 0 && `${perfNumber(r.buildup)} ${STATUS_NAMES[r.status].toLowerCase()}`,
+      r.fp > 0 && `${perfNumber(r.fp)} FP`,
+    ].filter(Boolean);
+  // Goals measured alike (DPS + Sorceries) share a number
+  const values = [...new Map(list.metrics.map((metric, k) => [metric, r.values[k]]))]
+    .map(([metric, v]) => `<b>${perfNumber(metric === "guard" ? Math.floor(v * 10) / 10 : v)}<small>${esc(METRICS[metric].unit)}</small></b>`).join("");
+  const around = [...(combo.targets?.values() ?? [])].some((t) => t.rows.length === 1 && t.rows[0].id === r.id);
+  const bare = bareDamage(data, result.nightfarer).get(r.id);
+  const gain = bare > 0 && r.damage > 0 ? r.damage / bare : 1;
+  const open = state.combo.perfDetail?.get(combo) === r.id;
+  return `<li class="${open ? "open" : ""}">
+    <button type="button" class="prow" data-perf-row="${comboIndex}" data-row-id="${esc(r.id)}" aria-expanded="${open}" title="${open ? "Hide" : "Show"} details">
+      <span class="pi">${i + 1}</span>
+      ${icon(r.icon, r.kind)}
+      <span class="pname">${around ? `<span class="paround" title="The combo is built around this attack">◎</span> ` : ""}${esc(r.name)} <em>${esc(r.move)}</em>${r.versions ? `<small class="pver" title="Other versions of this weapon (fire, magic ...) score lower">+${r.versions}</small>` : ""}
+        <small>${details.map(esc).join(" · ")}${Math.abs(gain - 1) > 0.0005 ? ` · <span class="${gain > 1 ? "pb" : "pd"}">${signed(gain)} from relics</span>` : ""}</small></span>
+      <span class="pval">${values}</span>
+    </button>
+    ${open ? perfDetail(r.id, list, combo, result, data) : ""}
+  </li>`;
+}
+
+/** Everything about one attack: what it is, where its numbers come from, each hit, and what every relic effect adds. */
+function perfDetail(id, list, combo, result, data) {
+  const situational = SITUATIONAL[result.situational]?.factor ?? 0.5;
+  const x = explainAttack(state.gd, data, result.nightfarer, comboEffects(combo, result), situational, id);
+  if (!x) return "";
+  const { row: r, bare, boosts, unused } = x;
+  const text = localText() || {};
+  const spell = r.spell, guard = r.key === "guard";
+  const about = spell ? text.spells?.[spell.id] : r.kind === "skill" ? text.skills?.[r.art] : text.weapons?.[r.weapon.id];
+  const schools = spell ? spell.s.map((s) => schoolNames(state.gd, data)[s]).filter(Boolean) : [];
+  const cr = ["Str", "Dex", "Int", "Fai", "Arc"].map((n, i) => r.weapon.cr[i] && `${n} ${perfNumber(r.weapon.cr[i])}`).filter(Boolean).join(" · ");
+  const facts = [];
+  const add = (label, value, note = "") => facts.push(`<div><dt>${label}</dt><dd>${value}${note ? `<small>${note}</small>` : ""}</dd></div>`);
+  if (guard) {
+    add("Guard boost", perfNumber(r.boost), boosts.length ? `${perfNumber(bare?.boost ?? r.boost)} without relics` : "");
+    ["Physical", "Magic", "Fire", "Lightning", "Holy"].forEach((n, e) => add(`${n} blocked`, `${perfNumber(r.negation[e])}%`));
+  } else {
+    if (!NO_RATE.has(r.key)) add("DPS", perfNumber(r.dps), `${perfNumber(bare.dps)} without relics`);
+    add("Damage", perfNumber(r.damage), `${perfNumber(bare.damage)} without relics`);
+    if (r.hits.length > 1 || r.hits[0]?.n > 1) add("Biggest hit", perfNumber(r.best));
+    if (r.key !== "stance") add("Time", `${r.time.toFixed(2)}s`, r.windup ? `${r.windup.toFixed(2)}s of it wind-up` : r.swings > 1 ? `${r.swings} swings` : "");
+    if (r.poise > 0) add("Poise damage", perfNumber(r.poise), NO_RATE.has(r.key) ? "" : `${perfNumber(r.poise / r.time)} per second`);
+    if (r.buildup > 0) add(STATUS_NAMES[r.status], perfNumber(r.buildup), NO_RATE.has(r.key) ? "buildup" : `${perfNumber(r.buildup / r.time)} per second`);
+    if (r.fp > 0) {
+      const bar = Math.round(vitals(state.gd, data, result.nightfarer, comboEffects(combo, result), situational).fp);
+      const uses = Math.floor(bar / r.fp);
+      add("FP", perfNumber(r.fp), `${uses} use${uses === 1 ? "" : "s"} on a full bar (${bar})`);
+    }
+  }
+  if (spell) add("Cast with", esc(r.weapon.n), `spell power ${times(r.power)}`);
+  else if (!guard) add("Attack power", Math.round(r.ar), `base ${perfNumber(r.weapon.ar.reduce((p, q) => p + q, 0))}${cr ? ` · scales ${cr}` : ""}`);
+
+  const hitNote = (h) => [h.mv !== undefined && `${perfNumber((Array.isArray(h.mv) ? Math.max(...h.mv) : h.mv) * 100)}% of attack power`, h.flat && `base ${perfNumber(h.flat.reduce((p, q) => p + q, 0))}`].filter(Boolean).join(" + ");
+  const hits = guard || !r.hits.length ? "" : `<h5>${r.hits.length > 1 ? "Each hit" : "The hit"}</h5><table class="ptable"><tbody>${r.hits.map((h, i) => `<tr><td>${i + 1}${h.n > 1 ? ` <small>×${h.n}</small>` : ""}</td><td><b>${perfNumber(h.damage)}</b></td><td>${elementText(h.elements, h.damage)}</td><td>${hitNote(h)}</td><td>${Math.abs(h.rate - 1) > 5e-4 ? `${times(h.rate)} boosts` : ""}</td><td>${h.poise > 0 ? `${perfNumber(h.poise)} poise` : ""}</td></tr>`).join("")}</tbody></table>`;
+
+  const effectOf = (b) => [
+    b.givesSkill && "puts this skill on your weapon",
+    Math.abs(b.damage - 1) > 5e-4 && `${signed(b.damage)} damage`,
+    Math.abs(b.poise - 1) > 5e-4 && `${signed(b.poise)} poise`,
+    Math.abs(b.time - 1) > 5e-4 && `${signed(b.time)} time`,
+    Math.abs(b.fp - 1) > 5e-4 && `${signed(b.fp)} FP`,
+    Math.abs(b.buildup - 1) > 5e-4 && (Number.isFinite(b.buildup) ? `${signed(b.buildup)} buildup` : "adds buildup"),
+    guard && Math.abs(b.guard - 1) > 5e-4 && `${signed(b.guard)} guard`,
+  ].filter(Boolean);
+  const boostRow = (b) => {
+    const worse = b.damage < 0.9995;
+    const per = b.text.map((t) => `${t.gives}${t.to ? ` to ${t.to}` : ""}${t.when ? ` (${t.when})` : ""}`).filter(Boolean).join("; ");
+    const notes = [
+      b.copies > 1 && (b.counted > 1 ? `${b.copies} copies, each counts` : `${b.copies} copies, doesn't stack: one counts`),
+      b.conditional && (situational === 0 ? "situational: ignored" : situational < 1 ? "situational: counted at half" : "situational: counted in full"),
+      `on ${[...new Set(b.sources.map((s) => s.name))].join(", ")}`,
+    ].filter(Boolean);
+    const about = text.effects?.[b.id];
+    return `<li class="${worse ? "worse" : ""}" title="${esc(about ?? b.effect.name)}">${effectIcon(data, b.id)}
+      <span class="bname">${esc(b.effect.name)}${b.copies > 1 ? ` <em>×${b.copies}</em>` : ""}<small>${esc(per || about || "")}</small><small class="bsrc">${esc(notes.join(" · "))}</small></span>
+      <b>${effectOf(b).map(esc).join("<br/>")}</b></li>`;
+  };
+  const gain = bare && bare.damage > 0 ? r.damage / bare.damage : 1;
+  const idle = unused.filter((b) => b.mods);
+  return `<div class="pdetail">
+    <div class="pd-head">
+      ${icon(r.icon, r.kind, "big")}
+      <div class="pd-title"><strong>${esc(spell ? r.name : r.kind === "skill" ? r.move : r.name)}</strong>
+        <span class="muted">${esc([spell ? ATTACK_KINDS[r.kind] : r.kind === "skill" ? `Skill on ${r.name}` : r.move, !spell && WEAPON_TYPES[r.type], schools.length && `${schools.join(", ")} school`].filter(Boolean).join(" · "))}</span>
+        ${about ? `<p>${esc(about).replace(/\n+/g, "<br/>")}</p>` : ""}</div>
+      ${r.kind === "skill" || spell ? icon(r.weapon.ic, "weapon", "side") : ""}
+    </div>
+    ${guard ? "" : `<p class="pd-aim"><button type="button" class="btn btn-ghost" data-aim-cat="${esc(list.cats[0]?.id ?? (NO_RATE.has(r.key) ? "strike" : "attack"))}" data-aim-at="${esc(r.id)}" data-aim-name="${esc(`${r.name}${spell ? "" : ` · ${r.move}`}`)}">Find the best relics for this attack</button></p>`}
+    <dl class="pfacts">${facts.join("")}</dl>
+    <div class="pd-cols">
+      <div><h5>Relic boosts on this attack ${gain !== 1 ? `<span class="${gain > 1 ? "pb" : "pd"}">${times(gain)} damage in all</span>` : ""}</h5>
+        ${boosts.length ? `<ul class="pboosts">${boosts.map(boostRow).join("")}</ul>` : `<p class="muted fine">None of these relics change this attack.</p>`}
+        ${idle.length ? `<details class="pidle"><summary>${idle.length} combat effect${idle.length === 1 ? "" : "s"} on these relics that ${idle.length === 1 ? "does" : "do"} nothing here</summary><ul>${idle.map((b) => `<li>${esc(b.effect.name)} <small>${esc(b.text.map((t) => `${t.gives}${t.to ? ` to ${t.to}` : ""}`).join("; "))}</small></li>`).join("")}</ul></details>` : ""}
+      </div>
+      <div>${hits}</div>
+    </div>
+  </div>`;
+}
+
+/** Above the results: what the attack numbers are, and filters for the lists. */
+function perfBar(data) {
+  const f = perfFilter();
+  const select = (key, label, options) => `<label class="perf-select"><span>${label}</span><select data-perf="${key}">${options.map(([v, n]) => `<option value="${esc(v)}" ${String(f[key]) === String(v) ? "selected" : ""}>${esc(n)}</option>`).join("")}</select></label>`;
+  const types = [...new Set(data.weapons.map((w) => WEAPON_TYPES[w.t]).filter(Boolean))].sort();
+  const on = f.kind !== "all" || f.element !== "all" || f.type !== "all" || f.text;
+  return `<div class="perf-bar">
+    <p class="muted fine perf-now">Combos are ordered by how well they match the build's sliders. Attack numbers are at level 15, every weapon fully upgraded, before enemy defenses · ${esc(data.source.replace(/ \(.*/, ""))}</p>
+    <details class="perf-more" ${on ? "open" : ""}><summary>Look up other attacks${on ? " (on)" : ""}</summary><div class="perf-filters">
+      ${select("kind", "Kind", [["all", "All kinds"], ...Object.entries(ATTACK_KINDS).map(([k, n]) => [k, n === "Sorcery" ? "Sorceries" : `${n}s`])])}
+      ${select("element", "Damage type", [["all", "Any"], ...ELEMENT_NAMES.map((n, e) => [e, n])])}
+      ${select("type", "Weapon type", [["all", "Any"], ...types.map((t) => [t, t])])}
+      <input type="search" class="text-input plain" data-perf-text placeholder="Find a weapon, skill or spell…" value="${esc(f.text)}" autocomplete="off" spellcheck="false" />
+    </div></details>
+  </div>`;
+}
+
+/** What a combo does for the character: HP and FP always, the rest when relics change it. */
+function vitalStrip(combo, result, data) {
+  const situational = SITUATIONAL[result.situational]?.factor ?? 0.5;
+  const v = vitals(state.gd, data, result.nightfarer, comboEffects(combo, result), situational);
+  const bare = vitals(state.gd, data, result.nightfarer, [], 0);
+  const change = (now, was) => (Math.abs(now / was - 1) > 5e-4 ? ` <i class="${now > was ? "pb" : "pd"}">${signed(now / was)}</i>` : "");
+  const items = [`HP <b>${perfNumber(v.hp)}</b>${change(v.hp, bare.hp)}`];
+  if (Math.abs(v.ehp / v.hp - 1) > 5e-4) items.push(`Effective HP <b>${perfNumber(v.ehp)}</b>`);
+  items.push(`FP <b>${perfNumber(v.fp)}</b>${change(v.fp, bare.fp)}`, `Stamina <b>${perfNumber(v.stamina)}</b>${change(v.stamina, bare.stamina)}`);
+  const taken = (x, label) => { if (Math.abs(x - 1) > 5e-4) items.push(`${label} <b class="${x < 1 ? "pb" : "pd"}">${signed(x)}</b>`); };
+  taken(v.taken[0], "Physical taken");
+  if (v.taken.slice(1).every((x) => Math.abs(x - v.taken[1]) < 1e-6)) taken(v.taken[1], "Elements taken");
+  else ["Magic", "Fire", "Lightning", "Holy"].forEach((n, e) => taken(v.taken[e + 1], `${n} taken`));
+  taken(1 / v.poise, "Poise damage taken");
+  taken(1 / v.skill, "Skill cooldown");
+  if (Math.abs(v.ultimate - 1) > 5e-4) items.push(`Ultimate gauge <b class="${v.ultimate > 1 ? "pb" : "pd"}">${signed(v.ultimate)}</b>`);
+  return `<p class="vital-strip" title="At level 15. Situational effects count as your Situational boosts setting says; effective HP is HP against physical damage.">${items.map((x) => `<span>${x}</span>`).join("")}</p>`;
+}
+
+function perfPanel(combo, i, result, data) {
+  const { lists, stats } = comboPerf(combo, result, data);
+  const open = state.combo.perfOpen?.has(combo);
+  const names = ["VIG", "MND", "END", "STR", "DEX", "INT", "FAI", "ARC"];
+  return lists.map((list, n) => {
+    const { rows } = list;
+    const shown = open ? rows : rows.slice(0, 8); // past the third only where there is room for them (CSS)
+    const more = n === 0 && lists.some((l) => l.rows.length > 3) ? `<button type="button" class="btn btn-ghost" data-perf-more="${i}" aria-expanded="${Boolean(open)}">${open ? "Show fewer" : `Show top ${Math.max(...lists.map((l) => l.rows.length))}`}</button>` : "";
+    return `<div class="perf-title"><span title="${esc(list.metrics.map((m) => METRICS[m].title).join("\n"))}">${esc(list.title)}</span>${more}</div>
+    ${open && n === 0 ? `<p class="muted fine perf-stats">${names.map((s, k) => `${s} ${stats[k] % 1 ? stats[k].toFixed(1) : stats[k]}`).join(" · ")}</p>` : ""}
+    ${rows.length ? `<ol class="perf-list${open ? "" : " short"}${n ? " extra" : ""}">${shown.map((r, k) => perfRow(r, k, list, combo, i, result, data)).join("")}</ol>` : `<p class="muted fine">No attack matches this.</p>`}`;
+  }).join("");
+}
+
+let perfTimer;
+/** Fills the level 15 panels a few at a time so a filter change doesn't freeze the page. */
+let perfRun = 0;
+function fillPerf() {
+  const run = ++perfRun;
+  const { result } = state.combo;
+  const data = combatData();
+  if (!result || !data) return;
+  const panels = [...document.querySelectorAll("[data-perf-panel]")];
+  let at = 0;
+  const step = () => {
+    if (run !== perfRun) return;
+    const until = performance.now() + 24;
+    while (at < panels.length && performance.now() < until) {
+      const el = panels[at++];
+      const i = Number(el.dataset.perfPanel);
+      el.innerHTML = perfPanel(result.combos[i], i, result, data);
+    }
+    if (at < panels.length) setTimeout(step);
+  };
+  step();
 }
 
 function comboCard(combo, i, result) {
@@ -1002,10 +1587,31 @@ function comboCard(combo, i, result) {
     })
     .join("");
   return `<article class="combo-card">
-    <header><span class="rank">#${i + 1}</span><span class="vname">${esc(combo.vessel.name)}</span><span class="meta" title="Wanted effects score most (weighted by priority), then character and recommended effects; avoided effects and curses subtract">score ${combo.points.toFixed(2)}</span></header>
+    <header><span class="rank">#${i + 1}</span><span class="vname">${esc(combo.vessel.name)}</span><span class="meta" title="${combo.fit !== undefined ? "How close it comes to the most your relics could give every goal, by importance, plus the single effects you want, minus curses. Goals compete for relic slots, so several at once can't all reach 100%" : "Wanted effects score most (weighted by importance); avoided effects and curses subtract"}">${combo.fit !== undefined ? `match ${percent(Math.max(0, combo.fit))}` : `score ${combo.points.toFixed(2)}`}</span></header>
+    ${goalBars(combo, result)}
     <div class="goals">${comboGoals(combo, result)}</div>
-    <div class="combo-grid">${cells}</div>
+    ${combatData() ? vitalStrip(combo, result, combatData()) : ""}
+    <div class="combo-body">${combatData() ? `<div class="perf" data-perf-panel="${i}"><p class="muted fine">Working out level 15 numbers…</p></div>` : ""}
+    <div class="combo-relics${showRelics() ? "" : " closed"}">
+      <button type="button" class="btn btn-ghost relics-btn" data-relics aria-expanded="${showRelics()}">${relicsLabel()}</button>
+      <p class="relic-line muted fine">${combo.relics.map((r, slot) => (r && !(slot >= 3 && result.excludeDeep) ? `<span class="rl c${r.color}" title="${esc(r.effects.flat().map((e) => e.name).join("\n"))}">${esc(r.name)}</span>` : "")).join("")}</p>
+      <div class="combo-grid">${cells}</div>
+    </div></div>
   </article>`;
+}
+
+/** How far each goal gets on one combo, most important first: what it comes to, as a share of the most your relics could give. */
+function goalBars(combo, result) {
+  const nf = state.combo.nightfarer;
+  const usable = combo.relics.flatMap((r, slot) => (!r || (slot >= 3 && result.excludeDeep) ? [] : r.effects.flat())).filter((e) => e.nightfarer === undefined || e.nightfarer === nf);
+  const rankOf = (c) => state.combo.build?.categories?.find((x) => x.id === c.id)?.rank ?? c.rank;
+  const cats = [...(result.categories ?? [])].sort((x, y) => rankOf(x) - rankOf(y));
+  if (!cats.length) return "";
+  return `<ul class="goal-bars">${cats.map((c) => {
+    const g = c.aimed && combo.targets?.has(c.id) && combatData() ? aimGoal(c, combo, result) : categoryGoal(c, usable, result);
+    const share = combo.shares?.get(c.id) ?? 0;
+    return `<li title="${esc(`${g.title}\n\n${percent(share)} of the way to the best your relics could do`)}"><span class="gname">${esc(c.cat.name)}</span><span class="gbar"><i style="width:${Math.round(share * 100)}%"></i></span><span class="gpart">${percent(share)}</span><span class="gtext">${esc(g.text)}</span></li>`;
+  }).join("")}</ul>`;
 }
 
 /** Checklist of the wanted effects for one combo (stacks reached), then avoided effects and other curses it carries. */
@@ -1039,10 +1645,73 @@ function comboGoals(combo, result) {
   return goals.join("") + avoided.join("") + curseRow;
 }
 
+/** What the combos are built around, to show only one kind. */
+const shownAround = (combo, result) => (!state.combo.onlyAround || result.around.find((p) => p.key === state.combo.onlyAround)?.plan === combo.plan);
+function aroundBar(result) {
+  const n = result.combos.filter((x) => shownAround(x, result)).length;
+  const button = (id, html, title) => `<button type="button" data-around="${esc(id)}" aria-pressed="${(state.combo.onlyAround ?? "") === id}" title="${esc(title)}">${html}</button>`;
+  return (result.around.length ? `<div class="around"><span class="muted fine">Built around</span><div class="segmented small">${button("", "Best", "The best combo for each first, best match first")}${result.around.map((p) => button(p.key, `${icon(p.rows[0].icon, p.rows[0].kind)} ${esc(p.label)}${p.reached && !p.extra ? ` <b>${perfNumber(p.reached)}</b>` : ""}`, p.rows.length > 1 ? `Averaged over: ${p.rows.map((r) => r.name).join(", ")}` : `Only combos built around ${p.label}${p.needs ? `, which takes ${p.needs}` : ""}`)).join("")}</div></div>` : "")
+    + `<p class="muted fine">${n} combo${n === 1 ? "" : "s"}${result.around.length && !state.combo.onlyAround ? ", the best for each first" : ""}</p>`;
+}
+
+const isItem = (aim) => aim.rows[0]?.kind === "item";
+const unitOf = (metric) => METRICS[metric]?.unit ?? { ehp: "effective HP", hp: "HP", fp: "FP", stamina: "stamina" }[metric];
+/** A goal aimed at real numbers: what this combo was built for, and what its relics do for it. { text, title } */
+function aimGoal(c, combo, result) {
+  const aim = combo.targets.get(c.id);
+  const situational = SITUATIONAL[result.situational]?.factor ?? 0.5;
+  const unit = unitOf(aim.metric);
+  const { gain, now } = aimResult(state.gd, combatData(), result.nightfarer, comboEffects(combo, result), situational, aim);
+  if (!aim.rows.length) return { text: `${perfNumber(now)} ${unit} (${signed(gain)})`, title: `${c.cat.name} at level 15` };
+  if (isItem(aim)) {
+    const also = [...new Set(comboEffects(combo, result).map((e) => e.effect).filter((e) => aim.also?.has(e)))];
+    return { text: `${aim.label} ${signed(gain)} damage${also.length ? `, +${also.length} more` : ""}`, title: [`Damage from these relics${aim.rows.length > 1 ? ", averaged over the kinds" : ""}`, ...also.map((e) => e.name)].join("\n") };
+  }
+  const list = aim.rows.map((r) => `${r.name} (${r.move})`);
+  return {
+    text: aim.rows.length > 1 ? `${aim.label} ${signed(gain)}, best ${perfNumber(now)} ${unit}` : `${perfNumber(now)} ${unit} (${signed(gain)}) · ${aim.label}`,
+    title: aim.rows.length > 1 ? `Built for ${aim.label.toLowerCase()}, averaged over ${list.length}:\n${list.join("\n")}` : `Built around ${list[0]}`,
+  };
+}
+
+/**
+ * A goal counted by effects: the members the combo carries (a copy of an effect that doesn't stack counts once) and, where
+ * strengths are known, their combined value, e.g. "+23% dmg". { text, title }
+ */
+function categoryGoal(c, usable, result) {
+  const members = new Set(c.members);
+  const counted = [];
+  for (const e of usable) {
+    if (!members.has(e) || (!e.stacks && counted.includes(e))) continue;
+    counted.push(e);
+  }
+  const dim = c.cat.dim;
+  const valueOf = (e) => (dim ? effectValue(e)?.[dim] : undefined);
+  const known = counted.filter((e) => typeof valueOf(e) === "number");
+  const steady = known.filter((e) => !effectValue(e).cond);
+  const sit = known.filter((e) => effectValue(e).cond);
+  let text = "";
+  if (steady.length) text += ` ${DIMENSIONS[dim].show(combine(dim, steady.map(valueOf)))}`;
+  if (sit.length) text += steady.length ? ` (${DIMENSIONS[dim].show(combine(dim, sit.map(valueOf)))} situational)` : ` ${DIMENSIONS[dim].show(combine(dim, sit.map(valueOf)))} situational`;
+  const unknown = counted.length - known.length;
+  if (!text) text = counted.length ? ` ×${counted.length}` : "";
+  else if (unknown) text += ` +${unknown} more`;
+  const title = counted.length
+    ? counted.map((e) => `${e.name}${valueOf(e) !== undefined ? ` (${DIMENSIONS[dim].show(valueOf(e))}${effectValue(e).cond ? ", situational" : ""})` : ""}`).join("\n") + (dim === "dmg" ? "\n\nAll of these multiplied together. They may apply to different attacks: the level 15 list shows what each attack really gets." : "")
+    : `No ${c.cat.name} effects in this combo`;
+  return { text: text.trim().replace(/^×(\d+)$/, (_, n) => `${n} effect${n === "1" ? "" : "s"}`) || "none", title };
+}
+
 // ---------------------------------------------------------------------------
 // Events
 // ---------------------------------------------------------------------------
 function wireGlobalEvents() {
+  // A picture the game doesn't have (some mod weapons): its symbol shows instead
+  document.addEventListener("error", (ev) => { if (ev.target.matches?.("img[data-icon]")) ev.target.remove(); }, true);
+  document.addEventListener("click", (ev) => {
+    const d = ev.target.closest?.("summary")?.parentElement;
+    if (d?.matches("[data-ed]")) (state.combo.edOpen ??= {})[d.dataset.ed] = !d.open;
+  });
   $("#file-input").addEventListener("change", (ev) => {
     const f = ev.target.files?.[0];
     if (f) loadFile(f);
@@ -1051,6 +1720,18 @@ function wireGlobalEvents() {
 
   const wantedEntry = (el) => state.combo.build?.wanted.find((e) => e.effectKey === Number(el.closest("[data-entry]")?.dataset.entry));
   const avoidEntry = (el) => state.combo.build?.avoid.find((e) => e.effectKey === Number(el.closest("[data-avoid]")?.dataset.avoid));
+  const catEntry = (el) => state.combo.build?.categories?.find((c) => c.id === el.closest("[data-cat]")?.dataset.cat);
+  // Remember which category member lists are open across re-renders
+  document.addEventListener("toggle", (ev) => {
+    const d = ev.target;
+    if (d.matches?.("[data-ed]")) {
+      return;
+    }
+    if (!d.matches?.("[data-cat-details]")) return;
+    state.combo.openCats ??= new Set();
+    const id = d.closest("[data-cat]").dataset.cat;
+    if (d.open) state.combo.openCats.add(id); else state.combo.openCats.delete(id);
+  }, true);
 
   document.addEventListener("change", (ev) => {
     const t = ev.target;
@@ -1071,44 +1752,26 @@ function wireGlobalEvents() {
       state.browse[t.dataset.toggle] = t.checked;
       return renderBrowseGrid();
     }
-    if (t.matches("[data-want-rank]")) {
-      const entry = wantedEntry(t);
-      if (t.value === "req") {
-        entry.minStacks = Math.max(1, entry.minStacks);
-        entry.maxStacks = Math.max(entry.maxStacks, entry.minStacks);
-      } else {
-        entry.rank = clampRank(t.value);
-        entry.minStacks = 0;
-      }
-      return comboChanged();
+    // An importance slider was let go: look for better combos (while it moved, the ones found were only reordered)
+    if (t.matches("input.imp")) return comboChanged({ rerender: false });
+    if (t.dataset.perf) {
+      perfFilter()[t.dataset.perf] = t.value;
+      return renderComboResults();
     }
-    if (t.matches("[data-level-rank]")) {
-      const key = Number(t.closest("[data-level]").dataset.level);
-      const b = state.combo.build;
-      let entry = b.wanted.find((w) => w.effectKey === key);
-      if (t.value === "") {
-        b.wanted = b.wanted.filter((w) => w.effectKey !== key);
-      } else {
-        if (!entry) b.wanted.push((entry = newWanted(state.gd, state.gd.effectByKey(key))));
-        if (t.value === "req") entry.minStacks = 1;
-        else { entry.rank = clampRank(t.value); entry.minStacks = 0; }
-      }
-      return comboChanged();
-    }
-    if (t.matches("[data-avoid-rank]")) {
-      const entry = avoidEntry(t);
-      entry.block = t.value === "block";
-      if (!entry.block) entry.rank = clampRank(t.value);
+    if (t.matches("[data-cat-member]")) {
+      const c = catEntry(t);
+      const key = Number(t.dataset.catMember);
+      c.exclude = t.checked ? c.exclude.filter((k) => k !== key) : [...c.exclude, key];
       return comboChanged();
     }
     // Re-sort once a stack slider is let go: it may have switched between required and ranked
     if (t.dataset.range) return renderCombo();
     if (t.matches("[data-strength]")) return comboChanged();
     if (t.name === "nf") {
+      leaveBuild();
       state.combo.nightfarer = Number(t.value);
       state.combo.build = null;
       state.combo.ui = {};
-      state.combo.result = null;
       saveNightfarer();
       renderCombo();
       return scheduleSearch();
@@ -1121,6 +1784,30 @@ function wireGlobalEvents() {
 
   document.addEventListener("input", (ev) => {
     const t = ev.target;
+    if (t.matches("input.imp")) {
+      const level = t.closest("[data-level]");
+      const entry = t.matches("[data-cat-imp]") ? catEntry(t) : t.matches("[data-avoid-imp]") ? avoidEntry(t)
+        : level ? state.combo.build.wanted.find((w) => w.effectKey === Number(level.dataset.level)) : wantedEntry(t);
+      entry.rank = rankForImportance(t.value);
+      t.style.setProperty("--at", `${((t.value - 1) / (MAX_RANK - 1)) * 100}%`);
+      t.setAttribute("aria-valuetext", `${t.value} of ${MAX_RANK}`);
+      refreshImportance();
+      return rearrange();
+    }
+    if (t.matches("[data-trait-filter]")) {
+      // Filter in place so the box keeps focus while typing
+      state.combo.traitFilter = t.value;
+      const q = t.value.trim().toLowerCase();
+      for (const chip of document.querySelectorAll(".trait-chip")) chip.hidden = Boolean(q) && !chip.dataset.search.includes(q);
+      for (const sec of document.querySelectorAll(".trait-sec")) sec.hidden = ![...sec.querySelectorAll(".trait-chip")].some((c) => !c.hidden);
+      return;
+    }
+    if (t.matches("[data-perf-text]")) {
+      perfFilter().text = t.value;
+      clearTimeout(perfTimer);
+      perfTimer = setTimeout(fillPerf, 200);
+      return;
+    }
     if (t.matches("[data-strength]")) {
       // Swap the entry to the chosen strength; the card re-renders when the slider is let go
       const li = t.closest("[data-entry]");
@@ -1174,6 +1861,37 @@ function wireGlobalEvents() {
       return renderBrowseGrid();
     }
     if (t.dataset.compare) return openCompare(t.dataset.compare);
+    if (t.dataset.perfRow !== undefined) {
+      const i = Number(t.dataset.perfRow);
+      const combo = state.combo.result.combos[i];
+      state.combo.perfDetail ??= new WeakMap();
+      if (state.combo.perfDetail.get(combo) === t.dataset.rowId) state.combo.perfDetail.delete(combo);
+      else state.combo.perfDetail.set(combo, t.dataset.rowId);
+      const panel = t.closest("[data-perf-panel]");
+      const top = t.getBoundingClientRect().top;
+      const { rowId } = t.dataset;
+      panel.innerHTML = perfPanel(combo, i, state.combo.result, combatData());
+      // Another row's details may have closed above this one: keep the clicked row where it was
+      const now = [...panel.querySelectorAll("[data-row-id]")].find((el) => el.dataset.rowId === rowId);
+      if (now) { $("#combo-results").scrollTop += now.getBoundingClientRect().top - top; now.focus({ preventScroll: true }); }
+      return;
+    }
+    if (t.dataset.fold) return toggleFold(t.dataset.fold);
+    if (t.dataset.relics !== undefined) {
+      state.combo.showRelics = !showRelics();
+      store.set("combo.showRelics", state.combo.showRelics);
+      for (const el of document.querySelectorAll(".combo-relics")) el.classList.toggle("closed", !state.combo.showRelics);
+      for (const el of document.querySelectorAll("[data-relics]")) { el.setAttribute("aria-expanded", String(state.combo.showRelics)); el.textContent = relicsLabel(); }
+      return;
+    }
+    if (t.dataset.perfMore !== undefined) {
+      const i = Number(t.dataset.perfMore);
+      const combo = state.combo.result.combos[i];
+      state.combo.perfOpen ??= new Set();
+      if (!state.combo.perfOpen.delete(combo)) state.combo.perfOpen.add(combo);
+      t.closest("[data-perf-panel]").innerHTML = perfPanel(combo, i, state.combo.result, combatData());
+      return;
+    }
     const b = state.combo.build;
     if (t.dataset.buildPick) {
       if (t.dataset.buildPick === b?.id) return;
@@ -1189,6 +1907,66 @@ function wireGlobalEvents() {
       b.wanted = b.wanted.filter((w) => state.gd.effectByKey(w.effectKey).group !== Number(t.dataset.removeFamily) || !perStrength(state.gd, state.gd.effectByKey(w.effectKey)));
       return comboChanged();
     }
+    if (t.dataset.style) {
+      const style = archetypesOf(b.nightfarer)[Number(t.dataset.style)];
+      b.categories = style.goals.map(([id, rank]) => ({ ...newCategory(categoryById(id)), rank }));
+      return comboChanged();
+    }
+    if (t.dataset.addCat) return addCategory(categoryById(t.dataset.addCat));
+    if (t.dataset.ownEffect) {
+      const effect = state.gd.effectByKey(Number(t.dataset.ownEffect));
+      return keepInPlace(t, () => addWanted(effect, { rank: catEntry(t).rank, focus: false }));
+    }
+    if (t.dataset.removeCat) {
+      b.categories = b.categories.filter((c) => c.id !== t.dataset.removeCat);
+      return comboChanged();
+    }
+    if (t.dataset.catAll !== undefined) {
+      const c = catEntry(t);
+      const all = categoryMembers(categoryById(c.id));
+      c.exclude = t.dataset.catAll === "1" ? [] : all.filter((e) => t.dataset.catAll === "0" || !inRelics(e)).map((e) => e.key);
+      return comboChanged();
+    }
+    if (t.dataset.wantMust !== undefined) {
+      const entry = wantedEntry(t);
+      setRequired(entry, entry.minStacks === 0);
+      return comboChanged();
+    }
+    if (t.closest("[data-level]")) {
+      const key = Number(t.closest("[data-level]").dataset.level);
+      let entry = b.wanted.find((w) => w.effectKey === key);
+      if (t.dataset.levelOff !== undefined) b.wanted = b.wanted.filter((w) => w !== entry);
+      else if (t.dataset.levelOn !== undefined) b.wanted.push((entry = newWanted(state.gd, state.gd.effectByKey(key))));
+      else if (t.dataset.levelMust !== undefined) setRequired(entry, entry.minStacks === 0);
+      else return;
+      return comboChanged();
+    }
+    if (t.dataset.avoidBlock !== undefined) {
+      const entry = avoidEntry(t);
+      entry.block = !entry.block;
+      return comboChanged();
+    }
+    if (t.dataset.avoidCap !== undefined) {
+      const entry = avoidEntry(t);
+      if (entry.max > 0) delete entry.max; else entry.max = 1;
+      return comboChanged();
+    }
+    if (t.dataset.withTrait) {
+      const entry = ownPriorities(state.gd, b.wanted).get(Number(t.dataset.withTrait));
+      return keepInPlace(t, () => { b.wanted = b.wanted.filter((w) => w !== entry); comboChanged(); });
+    }
+    if (t.dataset.around !== undefined) { state.combo.onlyAround = t.dataset.around || null; return renderComboResults(); }
+    if (t.dataset.unaim) { delete b.categories.find((c) => c.id === t.dataset.unaim).target; return comboChanged(); }
+    if (t.dataset.aimAt) {
+      // Build for this attack: the goal it was listed for aims at it (DPS or Single strike when there is none)
+      b.categories ??= [];
+      let cat = b.categories.find((c) => c.id === t.dataset.aimCat);
+      if (!cat) b.categories.push((cat = newCategory(categoryById(t.dataset.aimCat))));
+      cat.target = { id: t.dataset.aimAt, name: t.dataset.aimName };
+      toast(`Looking for the best relics for ${t.dataset.aimName}`);
+      return comboChanged();
+    }
+    if (t.dataset.situational) { b.situational = t.dataset.situational; return comboChanged(); }
     if (t.dataset.removeAvoid) {
       b.avoid = b.avoid.filter((e) => e.effectKey !== Number(t.dataset.removeAvoid));
       return comboChanged();

@@ -5,3 +5,9 @@ node_modules/
 *.sl2
 *.sl2.bak
 !test/fixtures/*.sl2
+
+# game data definitions and keys used by scripts/extract-combat.py
+.extract/
+# game icons and texts made by scripts/extract-art.py
+public/local/
+__pycache__/

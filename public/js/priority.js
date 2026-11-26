@@ -1,4 +1,5 @@
-// Effect priority ranks for the Combo Finder: 1 = most important ... 12 = least.
+// How important a build's goals and effects are to it. Set with a slider (importance 1 to 12); stored as a rank, its mirror
+// image: 1 = most important ... 12 = least.
 // Each rank is a step of 0.25 in scoring weight, from ×3 (rank 1) down to ×0.25 (rank 12).
 // The old High / Normal / Low levels land exactly on ranks 5 / 9 / 11 (×2 / ×1 / ×0.5).
 
@@ -22,11 +23,11 @@ export function rankOf({ rank, priority, weight } = {}) {
   return DEFAULT_RANK;
 }
 
-export function rankLabel(rank) {
-  if (rank === 1) return "1 · top";
-  if (rank === MAX_RANK) return `${MAX_RANK} · lowest`;
-  return String(rank);
-}
+/** Slider position (1 to 12) of a rank, and back. */
+export const importanceOf = (rank) => MAX_RANK + 1 - clampRank(rank);
+export const rankForImportance = (importance) => clampRank(MAX_RANK + 1 - Number(importance));
+/** Where a new goal or effect starts: the middle of the slider. */
+export const NEW_RANK = 7;
 
 /** Points lost for each copy of an avoided effect: half its rank's weight (rank 1 -1.5 ... rank 9 -0.5 ... rank 12 -0.125). */
 export const avoidPenaltyForRank = (rank) => weightForRank(rank) / 2;

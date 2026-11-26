@@ -25,6 +25,7 @@ export function buildCharacter(rawSlot, gd) {
       isUnique: gd.uniqueItemIds.has(r.itemId),
       sellable: !gd.unsellableItemIds.has(r.itemId),
       sortKey: r.sortKey,
+      effectIds: r.effects.flat(), // the game's ids: the same effect can have different strengths under different ids
       effects: r.effects.map(([e, c]) => (c === undefined ? [gd.effectFromId(e)] : [gd.effectFromId(e), gd.effectFromId(c)])),
       coordinates: [0, 0],
       coordinatesByColor: [0, 0],
