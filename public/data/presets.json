@@ -85,5 +85,53 @@
         "priority": "normal"
       }
     ]
+  },
+  {
+    "id": "undertaker-attack-ups-stamina",
+    "name": "Undertaker · Max attack ups + stamina",
+    "nightfarer": 9,
+    "excludeDeepEffects": false,
+    "cursePenalty": "strong",
+    "effects": [],
+    "avoid": [
+      {
+        "slug": "takingDamageCausesDeathBuildup",
+        "priority": 1,
+        "block": true
+      },
+      {
+        "slug": "ultimateArtChargingImpaired",
+        "priority": 1,
+        "block": true
+      },
+      {
+        "slug": "moreDamageTakenAfterEvasion",
+        "priority": 9,
+        "block": true
+      },
+      {
+        "slug": "reducedRuneAcquisition",
+        "priority": 4,
+        "max": 1
+      }
+    ],
+    "categories": [
+      {
+        "id": "attack",
+        "priority": 1,
+        "exclude": []
+      },
+      {
+        "id": "stamina",
+        "priority": 12,
+        "exclude": []
+      },
+      {
+        "id": "staminaRegen",
+        "priority": 12,
+        "exclude": []
+      }
+    ],
+    "situational": "half"
   }
 ]
