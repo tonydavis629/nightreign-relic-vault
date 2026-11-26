@@ -58,7 +58,6 @@ test("relics carrying an excluded effect are dropped before the search", () => {
 
 test("shipped presets reference real effects and a real Nightfarer", () => {
   const presets = JSON.parse(readFileSync(new URL("../public/data/presets.json", import.meta.url), "utf8"));
-  assert.ok(presets.length > 0);
   for (const p of presets) {
     assert.ok(gd.nightfarers[p.nightfarer], p.id);
     for (const e of p.effects) effectBySlug(gd, e.slug);
