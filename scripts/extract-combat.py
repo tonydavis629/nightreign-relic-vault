@@ -6,6 +6,7 @@ the installed game and from the More Map Variations mod. Used by the Combo Finde
 
 Only reads the game and mod files; only writes the two JSON files. Needs, in .extract/ (not committed):
   defs/*.xml        Nightreign paramdefs from github.com/soulsmods/Paramdex (NR/Defs)
+  names/NpcParam.txt  Paramdex's NpcParam row names (NR/Names), for the bosses ailments are measured on
   Keys.cs, ArchiveKeys.cs   the published keys, from github.com/vawser/Smithbox
 plus Node 22.15+ (zstd) and Windows (Oodle DLL from the game folder, AES from bcrypt.dll). Re-run after a game or MMV update.
 
@@ -261,6 +262,11 @@ def seconds(events, frame):
 ELEMENTS = ("Phys", "Mag", "Fire", "Thun", "Dark")
 STATS = ("Strength", "Dexterity", "Magic", "Faith", "Luck")
 STATUS = ("poizon", "disease", "blood", "freeze", "sleep", "madness")
+NPC_STATUS = ("poison", "desease", "blood", "freeze", "sleep", "madness")  # NpcParam's resist_ spelling, same order
+NPC_CORRECT = ("poison", "disease", "blood", "freeze", "sleep", "madness")  # and its resistCorrectId_ spelling
+RECOVER = ("Poision", "Desease", "Blood", "Freeze", "Sleep", "Madness")  # PlayerCommonParam's spelling, same order
+DOT = (0, 1)  # poison and scarlet rot: damage over time while they last
+STATUS_GRAPH = {0: "correctType_Poison", 2: "correctType_Blood", 4: "correctType_Sleep", 5: "correctType_Madness"}  # Arcane-scaled buildup
 GUARD = ("phys", "mag", "fire", "thun", "dark")
 BOWS = {50, 51, 53, 55, 56}  # wepTypes that shoot ammunition
 AMMO = {81, 83, 85, 86}
@@ -684,7 +690,7 @@ class Extract:
                 weapon["gb"] = num(W.get(w, "staminaGuardDef") * R.get(top, "staminaGuardDefRate"))
             if t in CATALYST:
                 weapon["sp"] = num(R.get(top, "unknown_1"))
-            status = {}
+            status, dots, graphs = {}, {}, {}
             for i in range(3):
                 sp = W.get(w, f"spEffectBehaviorId{i}")
                 if sp > 0 and sp + 0 in S:
@@ -694,8 +700,16 @@ class Extract:
                         v = S.get(use, f + "AttackPower") or S.get(sp, f + "AttackPower")
                         if v:
                             status[k] = v
+                            if k in DOT:
+                                dots[k] = self.dot(use if S.get(use, f + "AttackPower") else sp)
+                            if k in STATUS_GRAPH and S.get(use, "isUseStatusAilmentAtkPowerCorrect") and corr[4] > 0:
+                                graphs[k] = W.get(w, STATUS_GRAPH[k])
             if status:
                 weapon["st"] = status
+            if dots:
+                weapon["sd"] = dots
+            if graphs:  # buildup grows with Arcane: its scaling (cr[4]) on this curve
+                weapon["sg"] = graphs
             # Starting gear only its own Nightfarer has (reinforce types 100 and 4800, plus the two shields)
             owner = next((h for h in heroes if re.match(h + r"'s? ", names[w])), None)
             if owner and (base in (100, 4800) or w in (30750000, 32750000, 33770000)):
@@ -734,6 +748,42 @@ class Extract:
                 weapon["va"] = W.get(w, "behaviorVariationId")
             out.append(weapon)
         return out, {k: v for k, v in movesets.items() if v}, {k: v for k, v in skills.items() if v}
+
+    def dot(self, sp):
+        """[% of max HP, flat HP, every N seconds, for N seconds] an ailment's special effect takes while it lasts."""
+        S = self.p("SpEffectParam")
+        return [num(S.get(sp, "changeHpRate")), S.get(sp, "changeHpPoint"), num(S.get(sp, "motionInterval")), num(S.get(sp, "effectEndurance"))]
+
+    def enemies(self):
+        """Bosses to measure ailments on: { row: {n, hp, r: resistance per ailment, g: growth table per ailment} }, plus the
+        growth tables (resistance after the 1st..5th proc = base x rate + points) and how fast buildup wears off (per second).
+        Names come from Paramdex's NpcParam row names (.extract/names/NpcParam.txt)."""
+        path = os.path.join(TOOLS, "names", "NpcParam.txt")
+        if not os.path.exists(path):
+            return None
+        names = {}
+        for line in open(path, encoding="utf-8"):
+            a, _, b = line.strip().partition(" ")
+            if a.isdigit() and re.search(r"\((?:Enhanced )?Boss|Night Boss\)|Night Boss;", b) and "Spirit" not in b and "Entourage" not in b:
+                names[int(a)] = b.replace(" - ", ", ")
+        N, RC, PC = self.p("NpcParam"), self.p("ResistCorrectParam"), self.p("PlayerCommonParam")
+        out, seen, tables = {}, set(), set()
+        for r, n in sorted(names.items()):
+            if r not in N:
+                continue
+            e = {"n": n, "hp": N.get(r, "hp"), "r": [N.get(r, f"resist_{s}") for s in NPC_STATUS], "g": [N.get(r, f"resistCorrectId_{s}") for s in NPC_CORRECT]}
+            same = json.dumps([re.sub(r" \((?:Enhanced )?Boss\)$", "", n), e["r"], e["g"]])
+            if same in seen:
+                continue
+            seen.add(same)
+            out[r] = e
+            tables |= set(e["g"])
+        pc = list(PC.rows)[0]
+        return {
+            "list": out,
+            "growth": {i: [[num(RC.get(i, f"addPoint{k}")) for k in range(1, 6)], [num(RC.get(i, f"addRate{k}")) for k in range(1, 6)]] for i in sorted(tables) if i in RC},
+            "decay": [num(PC.get(pc, f"resistRecoverPoint_{s}_Enemy")) for s in RECOVER],
+        }
 
     def heroes(self):
         H = self.p("HeroStatusParam")
@@ -794,6 +844,9 @@ class Extract:
         status = {k: g(f + "AttackPower") for k, f in enumerate(STATUS) if g(f + "AttackPower")}
         if status and 20 <= g("spAttribute") <= 26:
             m["sb"] = status
+            dots = {k: self.dot(row) for k in status if k in DOT}
+            if dots:
+                m["sd"] = dots
         costs = [num(g(f)) for f in ("magicConsumptionRate", "miracleConsumptionRate", "artsConsumptionRate")]
         if any(abs(c - 1) > 1e-4 for c in costs):
             m["fp"] = costs
@@ -882,7 +935,7 @@ class Extract:
                 if m and row == scripted and (per := self.tiers(row)):
                     m["per"] = per
                 if m and chained:
-                    m.pop("sb", None)
+                    m.pop("sb", None), m.pop("sd", None)
                     m.setdefault("if", "when triggered")
                     # A triggered drop in attack power is something done to the enemy
                     if max(m["r"] if isinstance(m.get("r"), list) else [m.get("r", 1)]) < 1 or not set(m) - {"if", "s", "so", "in", "w", "t"}:
@@ -970,12 +1023,13 @@ class Extract:
         spells = self.spells()
         hits = [h for m in movesets.values() for x in m for h in x["h"]] + [h for s in skills.values() for h in s["h"]]
         aec = {w["ae"] for w in weapons} | {h["a"] for h in hits if "a" in h}
-        curves = {c for w in weapons for c in w["ct"]} | {100, 101, 104}  # max HP from Vigor, FP from Mind, stamina from Endurance
+        curves = {c for w in weapons for c in w["ct"]} | {c for w in weapons for c in w.get("sg", {}).values()} | {100, 101, 104}  # max HP from Vigor, FP from Mind, stamina from Endurance
         return {
             "source": self.label, "heroes": self.heroes(), "curves": self.curves(curves), "scaling": self.element_scaling(aec),
             "moves": {**{k: label for k, label, _, _ in MOVES}, **dict(FIRST.values())}, "weapons": weapons, "movesets": movesets, "skills": skills, "spells": spells,
             "effects": effects, "startArts": arts,
             "effectIcons": {i: icon for i in sorted(effects) if i in A and (icon := A.get(i, "statusIconId")) > 0},
+            **({"enemies": enemies} if (enemies := self.enemies()) else {}),
         }
 
 

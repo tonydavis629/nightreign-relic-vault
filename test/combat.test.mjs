@@ -287,7 +287,14 @@ test("conditions that can't hold for an attack don't count", () => {
   near(ratio(WYLDER, [blood], ...gs, "damage", 0.5), 1, "nothing here inflicts poison");
   near(ratio(WYLDER, [blood], ...gs, "damage", 1), 1.2, "counted in full");
   const poison = data.weapons.find((w) => w.st?.[0] && w.mv && !w.h);
-  near(ratio(WYLDER, [blood], poison.n, "R1 chain", "damage", 0.5), 1.1, poison.n);
+  // An attack that poisons the boss itself counts the boost for as long as the poison is on (Fulghor: no resistance above 154)
+  const on = find(run(WYLDER, [blood], 0.5), poison.n, "R1 chain").ailment;
+  assert.ok(on.procs >= 1 && on.uptime > 0.5 && on.uptime < 1, JSON.stringify(on));
+  near(ratio(WYLDER, [blood], poison.n, "R1 chain", "damage", 0.5), 1 + 0.2 * on.uptime, poison.n);
+  // A boss immune to poison: never poisoned, no boost
+  const immune = { ...data, enemy: Object.keys(data.enemies.list).find((k) => data.enemies.list[k].r[0] >= 999) };
+  const rows = (names) => find(attackRows(gd, immune, WYLDER, relic(...names), 0.5).rows, poison.n, "R1 chain").damage;
+  near(rows([blood]) / rows([]), 1, "immune to poison");
 });
 
 test("max HP from Vigor, as the game's curve gives it", () => {

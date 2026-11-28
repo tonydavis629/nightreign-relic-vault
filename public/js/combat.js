@@ -138,7 +138,8 @@ export function collectModifiers(gd, data, effects, nightfarer, situational) {
       const earned = m.acc || (m.on && m.r !== undefined) || ALWAYS_UP.test(effect.name); // earned by the attack's own hits (see attackRows), or kept up all fight
       const conditional = !kills && !onHit && !earned && (Boolean(m.if) || Boolean(effectValue(effect)?.cond && !m.s && !m.st));
       const amount = conditional ? situational : 1;
-      if (amount > 0) mods.push({ ...m, amount, conditional, name: effect.name, why: m.if, ail: ailments(effect.name) });
+      const ail = ailments(effect.name);
+      if (amount > 0 || (conditional && ail?.some((i) => DOT_AILMENTS.includes(i)))) mods.push({ ...m, amount, conditional, name: effect.name, why: m.if, ail });
     }
   }
   return mods;
@@ -297,6 +298,55 @@ export function statsWith(data, nightfarer, mods) {
 }
 
 // ---------------------------------------------------------------------------
+// Ailments on a boss
+// ---------------------------------------------------------------------------
+const ailmentWord = (k) => STATUS_NAMES[k].toLowerCase();
+const IMMUNE = 999; // the game's resistance for "can't be inflicted"
+const DOT_AILMENTS = [0, 1]; // poison and scarlet rot: they last, deal damage while they do, and "facing ... afflicted" boosts last with them
+
+/** Bosses ailments are measured on, by name: [{ id, n, hp, r, g }]. */
+export function enemyList(data) {
+  return Object.entries(data.enemies?.list ?? {}).map(([id, e]) => ({ id, ...e }));
+}
+/** The boss chosen for `data` (data.enemy, a row id), else Fulghor: no resistance above the usual 154. */
+export function enemyOf(data) {
+  const list = data.enemies?.list;
+  if (!list) return null;
+  const id = data.enemy && list[data.enemy] ? data.enemy : Object.keys(list).find((k) => /^Fulghor/.test(list[k].n)) ?? Object.keys(list)[0];
+  return { id, ...list[id] };
+}
+
+/**
+ * What `perSecond` buildup of ailment `k` does to `enemy` over `seconds`: { procs, first (seconds to the first), uptime (share
+ * of the time it is on), dot (damage it deals) }. Buildup wears off at the game's rate; while the ailment is on, no more builds
+ * up; after each proc the resistance grows by the boss's table (base x rate + points), and at 999 it can't be inflicted again.
+ * `dot`: [% of max HP, flat HP, every N seconds, lasting N seconds] (poison, rot), else nothing is dealt and nothing lasts.
+ */
+export function afflict(data, enemy, k, perSecond, dot, seconds = FIGHT) {
+  const none = { procs: 0, first: null, uptime: 0, dot: 0 };
+  const base = enemy?.r?.[k];
+  const net = perSecond - (data.enemies?.decay?.[k] ?? 0);
+  if (!(base < IMMUNE) || !(net > 0)) return none;
+  const [points, rates] = data.enemies.growth?.[enemy.g[k]] ?? [[], []];
+  const lasts = dot?.[3] ?? 0;
+  let t = 0, procs = 0, up = 0, dealt = 0, first = null;
+  while (procs < 50) {
+    const i = Math.min(procs, 5) - 1;
+    const resist = i < 0 ? base : base * (rates[i] ?? 1) + (points[i] ?? 0);
+    if (resist >= IMMUNE) break;
+    t += resist / net;
+    if (t >= seconds) break;
+    first ??= t;
+    procs++;
+    const on = Math.min(lasts, seconds - t);
+    up += on;
+    if (dot) dealt += Math.floor(on / dot[2]) * ((dot[0] / 100) * enemy.hp + dot[1]);
+    t += lasts;
+  }
+  return { procs, first, uptime: up / seconds, dot: dealt };
+}
+
+// ---------------------------------------------------------------------------
 // Rows
 // ---------------------------------------------------------------------------
 /**
@@ -327,7 +377,7 @@ export function attackRows(gd, data, nightfarer, effects, situational = 0.5, onl
       let poise = 1;
       const boosts = [];
       for (const m of mods) {
-        if ((m.r === undefined && m.p === undefined) || m.acc || (m.on && m.r !== undefined) || !applies(m, a)) continue; // earned by hits: see finish
+        if ((m.r === undefined && m.p === undefined) || m.acc || (m.on && m.r !== undefined) || !(m.amount > 0) || !applies(m, a)) continue; // earned by hits: see finish
         for (let e = 0; e < 5; e++) rates[e] *= 1 + (rateOf(m, e) - 1) * m.amount;
         if (m.p) poise *= 1 + (m.p - 1) * m.amount;
         boosts.push(m);
@@ -346,6 +396,9 @@ export function attackRows(gd, data, nightfarer, effects, situational = 0.5, onl
     back: (time, landed) => mods.reduce((x, m) => x + (m.sh ? m.sh * m.amount * Math.min(landed, m.shd ? Math.max(1, Math.floor(time / m.shd)) : landed) : 0), 0),
   };
   const relicAils = buildups.flatMap((m) => Object.keys(m.sb).map(Number));
+  const enemy = situational < 1 ? enemyOf(data) : null; // in full, every situation counts as met anyway
+  // A weapon's buildup grows with Arcane where the game scales it: its Arcane scaling on the ailment's curve
+  const statusOf = (w) => Object.fromEntries(Object.entries(w.st ?? {}).map(([k, v]) => [k, w.sg?.[k] ? v * (1 + (w.cr[4] / 100) * curve(data, w.sg[k], stats[7])) : v]));
   const finish = (row, hits, context) => {
     context.ails = [...Object.keys(context.status ?? {}).map(Number), ...relicAils];
     row.elements = [0, 0, 0, 0, 0];
@@ -395,15 +448,9 @@ export function attackRows(gd, data, nightfarer, effects, situational = 0.5, onl
       row.elements = row.elements.map((x, e) => x * rateOf(m, e));
       boosts.set({ ...m, why: `kept up by this attack's own ${SUB_NAMES[kinds[0]] ?? "hits"}` }, 1);
     }
-    row.boosts = [...boosts.keys()];
-    row.rate = row.damage / row.time; // with no stamina or FP limit
-    const ten = overTime(row, WINDOW, stamina, fpBar, back);
-    row.dps = ten.dps;
-    row.uses = ten.uses;
-    row.limit = ten.limit;
-    row.sustained = overTime(row, FIGHT, stamina, fpBar, back).dps;
     // Ailments: the weapon's own buildup and "Attacks inflict ..." relics
     row.buildup = 0;
+    const dots = {};
     if (context.status) {
       const totals = {};
       for (const h of hits) {
@@ -414,7 +461,43 @@ export function attackRows(gd, data, nightfarer, effects, situational = 0.5, onl
       }
       row.builds = totals;
       for (const [k, v] of Object.entries(totals)) if (v > row.buildup) { row.buildup = v; row.status = Number(k); }
+      for (const m of buildups) for (const [k, d] of Object.entries(m.sd ?? {})) dots[k] = d;
+      Object.assign(dots, context.dots);
     }
+    // Poison and rot on the chosen boss, over a fight of repeating this attack: how long they are on decides how much the
+    // boosts for "facing poisoned / rotting enemies" count (instead of the situational share), and they deal their damage
+    let dot = 0;
+    if (enemy && row.buildup > 0) {
+      const uses = overTime(row, FIGHT, stamina, fpBar, back).uses;
+      const on = {};
+      for (const k of DOT_AILMENTS) {
+        if (!(row.builds[k] > 0)) continue;
+        const a = afflict(data, enemy, k, (row.builds[k] * uses) / FIGHT, dots[k]);
+        on[k] = a.uptime;
+        dot += a.dot;
+        if (k === row.status || !row.ailment) row.ailment = { status: k, enemy: enemy.n, ...a };
+      }
+      for (const m of [...boosts.keys()]) {
+        if (!m.conditional || !(m.amount < 1) || !m.ail?.some((k) => k in on)) continue;
+        boosts.delete(m);
+      }
+      for (const m of mods) {
+        if (!m.conditional || !(m.amount < 1) || !m.ail?.some((k) => k in on) || m.r === undefined) continue;
+        if (!applies({ ...m, amount: 1 }, { kind: context.kind, type: context.type, subs: context.melee ? [MELEE] : [], ails: context.ails })) continue;
+        const u = Math.max(...m.ail.map((k) => on[k] ?? 0));
+        row.elements = row.elements.map((x, e) => x * (1 + (rateOf(m, e) - 1) * u) / (1 + (rateOf(m, e) - 1) * m.amount));
+        row.damage = row.elements.reduce((x, y) => x + y, 0);
+        if (u > 0) boosts.set({ ...m, amount: u, why: `${enemy.n}: ${ailmentWord(m.ail.find((k) => k in on))} on ${Math.round(u * 100)}% of a ${FIGHT}s fight` }, 1);
+      }
+    }
+    row.boosts = [...boosts.keys()];
+    row.rate = row.damage / row.time; // with no stamina or FP limit
+    const ten = overTime(row, WINDOW, stamina, fpBar, back);
+    row.dps = ten.dps + dot / FIGHT;
+    row.uses = ten.uses;
+    row.limit = ten.limit;
+    row.sustained = overTime(row, FIGHT, stamina, fpBar, back).dps + dot / FIGHT;
+    row.dot = dot / FIGHT;
     rows.push(row);
   };
 
@@ -441,11 +524,12 @@ export function attackRows(gd, data, nightfarer, effects, situational = 0.5, onl
     const total = w.cr.reduce((x, y) => x + y, 0);
     const suited = Boolean(w.h) || total <= 0 || w.cr.reduce((x, y, i) => x + (good[i] ? y : 0), 0) >= total * 0.6;
     const base = { name: w.n, type: w.t, suited, rarity: w.r, weapon: w, ar: ar.reduce((x, y) => x + y, 0), arBy: ar };
+    const status = statusOf(w);
     for (const move of data.movesets[w.mv] ?? []) {
       const id = `w:${w.id}:${move.k}`;
       if (only && id !== only) continue;
       finish({ ...base, id, icon: w.ic, kind: "weapon", move: w.aa ? "Shots" : data.moves[move.k], key: move.k, time: move.t, swings: move.n ?? 1, fp: 0, sc: (move.sc ?? 0) * (w.sr ?? 1) }, move.h,
-        { kind: "weapon", type: w.t, power, poise: w.p, status: w.st ?? {}, melee: !w.aa });
+        { kind: "weapon", type: w.t, power, poise: w.p, status, dots: w.sd ?? {}, melee: !w.aa });
     }
     // A starting armament also has the skill a relic puts on it
     const given = w.va === undefined ? [] : arts.map((a) => data.skills[`${a}/${w.va}`]);
@@ -453,7 +537,7 @@ export function attackRows(gd, data, nightfarer, effects, situational = 0.5, onl
       const id = `k:${w.id}:${skill?.n}`;
       if (!skill || NEEDS_SPELL.has(skill.n) || (only && id !== only)) continue;
       finish({ ...base, id, icon: skill.ic, art: skill.art, kind: "skill", move: skill.n, key: skill.stance ? "stance" : "skill", time: skill.t, swings: 1, fp: skill.fp * fpRate[2], sc: (skill.sc ?? 0) * (w.sr ?? 1) }, skill.h,
-        { kind: "weapon", type: w.t, power, poise: w.p, status: w.st ?? {}, melee: !w.aa });
+        { kind: "weapon", type: w.t, power, poise: w.p, status, dots: w.sd ?? {}, melee: !w.aa });
     }
     if (w.g && (!only || only === `w:${w.id}:guard`)) {
       // Guard boost: how much of a blocked hit's stamina damage is kept; relics lower what is left

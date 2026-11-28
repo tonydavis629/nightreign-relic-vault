@@ -7,7 +7,8 @@
 //     categories: [{ id, priority, exclude: [slug] }], // wanted effect categories (categories.js), with the
 //                                                       // member effects unticked by hand
 //                                                       // and the attack it aims at (target: { id, name })
-//     situational: "full" | "half" | "off" }           // how category effects that need a situation count
+//     situational: "full" | "half" | "off",           // how category effects that need a situation count
+//     enemy? }                                          // the boss poison and rot are measured on (NpcParam row id)
 // Older builds kept curses and exclusions in `effects` (max 0 = excluded); those load into `avoid`.
 //
 // Effects that come in strengths ("Physical Attack Up", "+1" ... "+4") form a family.
@@ -37,6 +38,7 @@ export function fromStored(gd, stored, bySlug = slugIndex(gd)) {
     avoid: [],
     categories: [],
     situational: SITUATIONAL[stored.situational] ? stored.situational : "half",
+    enemy: stored.enemy ? String(stored.enemy) : null,
   };
   let missing = 0;
   const seen = new Set();
@@ -98,6 +100,7 @@ export function toStored(gd, build) {
     avoid: build.avoid.map((a) => ({ slug: slug(a.effectKey), priority: a.rank, ...(a.block && { block: true }), ...(!a.block && a.max > 0 && { max: a.max }) })),
     categories: (build.categories ?? []).map((c) => ({ id: c.id, priority: c.rank, exclude: c.exclude.map(slug), ...(c.target && { target: c.target }) })),
     situational: build.situational ?? "half",
+    ...(build.enemy && { enemy: build.enemy }),
   };
 }
 
@@ -268,6 +271,7 @@ export function signature(build) {
     build.avoid.map((a) => `${a.effectKey}:${a.block ? "b" : `${clampRank(a.rank)}${a.max > 0 ? `<=${a.max}` : ""}`}`).sort(),
     (build.categories ?? []).map((c) => `${c.id}:${clampRank(c.rank)}:${[...c.exclude].sort((x, y) => x - y).join(",")}${c.target ? `:${c.target.id}` : ""}`).sort(),
     build.categories?.length ? build.situational : "",
+    build.enemy ?? "",
   ]);
 }
 

@@ -5,7 +5,7 @@ import { Color, EffectType, ItemType, RELIC_COLORS, createGameData, isSameGroup,
 import { availableEffects as computeAvailableEffects, buildCharacter } from "./model.js";
 import { archetypesOf } from "./archetypes.js";
 import { emptyBuild, familyName, familyOf, fitStacks, fromStored, newAvoid, newCategory, newWanted, orBetterFamily, ownPriorities, perStrength, signature, summary, toStored, wantsAnything } from "./builds.js";
-import { ATTACK_KINDS, ELEMENT_NAMES, METRICS, NO_RATE, STATUS_NAMES, WEAPON_TYPES, WINDOW, attackRows, explainAttack, rankRows, schoolNames, vitals } from "./combat.js";
+import { ATTACK_KINDS, ELEMENT_NAMES, METRICS, NO_RATE, STATUS_NAMES, WEAPON_TYPES, WINDOW, attackRows, enemyList, enemyOf, explainAttack, rankRows, schoolNames, vitals } from "./combat.js";
 import { CATEGORIES, SITUATIONAL, categoryById, categoryEffects, memberStrength } from "./categories.js";
 import { DIMENSIONS, combine, effectValue } from "./effect-values.js";
 import { MAX_RANK, clampRank, importanceOf, rankForImportance, weightForRank } from "./priority.js";
@@ -778,7 +778,7 @@ async function runComboSearch() {
   renderComboResults();
   const current = () => { if (run !== comboRun) throw new SearchCancelled(); };
   try {
-    const data = needsCombatData(b) ? await combatReady() : null;
+    const data = needsCombatData(b) ? facing(await combatReady(), b.enemy) : null;
     current();
     let fresh = 0; // searches not remembered from before
     const { aims, ...found } = await findCombos({
@@ -961,10 +961,17 @@ function effectsEditor(b) {
     cats.length && `${cats.length} goal${cats.length === 1 ? "" : "s"}`,
     b.wanted.length && `${b.wanted.length} effect${b.wanted.length === 1 ? "" : "s"}${required ? ` (${required} required)` : ""}`,
   ].filter(Boolean).join(" · ");
+  const data = cats.length ? combatData() : null;
+  const bosses = data ? enemyList(data).sort((x, y) => x.n.localeCompare(y.n)) : [];
+  const chosen = bosses.length ? enemyOf(facing(data, b.enemy)) : null;
+  const res = (e) => [0, 1].map((k) => `${STATUS_NAMES[k].toLowerCase()} ${e.r[k] >= 999 ? "immune" : e.r[k]}`).join(", ");
   const situational = cats.length ? `<div class="opt-row" title="Effects that only work in some situations: after defeating an invader, against afflicted enemies, while a buff is up …">
       <span>Situational boosts</span>
       <div class="segmented small">${Object.entries(SITUATIONAL).map(([k, v]) => `<button type="button" data-situational="${k}" aria-pressed="${(b.situational ?? "half") === k}" title="${esc(v.title)}">${v.label}</button>`).join("")}</div>
-    </div>` : "";
+    </div>${chosen ? `<div class="opt-row" title="Poison and scarlet rot are measured on this boss over a fight: an attack that inflicts them counts its 'facing poisoned / rotting enemy' boosts for as long as they are on, plus the damage they deal. Its resistance grows after each time, as in the game.">
+      <span>Ailments on</span>
+      <select data-enemy>${bosses.map((e) => `<option value="${e.id}" ${e.id === chosen.id ? "selected" : ""}>${esc(e.n)} · ${res(e)}</option>`).join("")}</select>
+    </div>` : ""}` : "";
   return `
     <div class="ed-block wanted-block">
       <div id="want-picker"></div>
@@ -1314,7 +1321,21 @@ function combatData() {
   const which = /\.co2$/i.test(state.fileName ?? "") ? "mmv" : "vanilla";
   state.combat ??= {};
   if (state.combat[which] === undefined) combatReady().then(() => renderComboResults());
-  return state.combat[which];
+  return facing(state.combat[which], state.combo?.build?.enemy);
+}
+/** "poisons in 3.2s, on 86% of a 60s fight" for an attack's ailment on the chosen boss. */
+function ailmentText(a) {
+  const word = STATUS_NAMES[a.status].toLowerCase();
+  return a.procs ? `${word} on ${Math.round(a.uptime * 100)}% of a fight (first after ${a.first.toFixed(1)}s, ${a.procs}×)` : `${word} never procs on ${a.enemy}`;
+}
+/** Combat data with the boss poison and rot are measured on (one copy per boss, so per-data caches keep working). */
+const facingCache = new WeakMap();
+function facing(data, enemy) {
+  if (!data || !enemy) return data;
+  if (!facingCache.has(data)) facingCache.set(data, new Map());
+  const copies = facingCache.get(data);
+  if (!copies.has(enemy)) copies.set(enemy, { ...data, enemy });
+  return copies.get(enemy);
 }
 /** The same, as a promise. */
 function combatReady() {
@@ -1385,7 +1406,7 @@ function comboPerf(combo, result, data) {
   const filter = perfFilter();
   const situational = SITUATIONAL[result.situational]?.factor ?? 0.5;
   const lists = attackLists(result);
-  const key = JSON.stringify([data.source, result.nightfarer, situational, filter, lists.map((l) => l.id), effects.map((e) => e.id).sort((x, y) => x - y)]);
+  const key = JSON.stringify([data.source, data.enemy ?? "", result.nightfarer, situational, filter, lists.map((l) => l.id), effects.map((e) => e.id).sort((x, y) => x - y)]);
   let perf = perfCache.get(key);
   if (!perf) {
     const { rows, stats } = attackRows(state.gd, data, result.nightfarer, effects, situational);
@@ -1414,6 +1435,7 @@ function perfRow(r, i, list, combo, comboIndex, result, data) {
       r.poise > 0 && `${perfNumber(r.poise)} poise`,
       has("sustained") && r.fp > 0 && r.sustained < r.dps * 0.999 && "FP runs out",
       r.buildup > 0 && `${perfNumber(r.buildup)} ${STATUS_NAMES[r.status].toLowerCase()}`,
+      r.ailment && ailmentText(r.ailment),
       r.fp > 0 && `${perfNumber(r.fp)} FP`,
       r.stamina > 0 && `${perfNumber(r.stamina)} stamina`,
       r.limit && !NO_RATE.has(r.key) && `${r.limit === "FP" ? "out of FP" : "short of stamina"} in ${WINDOW}s (${r.uses} use${r.uses === 1 ? "" : "s"}, ${perfNumber(r.rate)} DPS unlimited)`,
@@ -1460,6 +1482,7 @@ function perfDetail(id, list, combo, result, data) {
     if (r.key !== "stance") add("Time", `${r.time.toFixed(2)}s`, r.windup ? `${r.windup.toFixed(2)}s of it wind-up` : r.swings > 1 ? `${r.swings} swings` : "");
     if (r.poise > 0) add("Poise damage", perfNumber(r.poise), NO_RATE.has(r.key) ? "" : `${perfNumber(r.poise / r.time)} per second`);
     if (r.buildup > 0) add(STATUS_NAMES[r.status], perfNumber(r.buildup), NO_RATE.has(r.key) ? "buildup" : `${perfNumber(r.buildup / r.time)} per second`);
+    if (r.ailment) add(`On ${r.ailment.enemy}`, r.ailment.procs ? `${Math.round(r.ailment.uptime * 100)}% of a fight` : "never", ailmentText(r.ailment) + (r.dot > 0 ? ` · ${perfNumber(r.dot)} DPS of it from the ${STATUS_NAMES[r.ailment.status].toLowerCase()} itself` : ""));
     if (r.fp > 0) {
       const bar = Math.round(vitals(state.gd, data, result.nightfarer, comboEffects(combo, result), situational).fp);
       const uses = Math.floor(bar / r.fp);
@@ -1766,6 +1789,10 @@ function wireGlobalEvents() {
     if (t.matches("[data-save-select]")) {
       state.combo.result = null;
       return loadLive(t.value);
+    }
+    if (t.matches("[data-enemy]") && state.combo.build) {
+      state.combo.build.enemy = t.value;
+      return comboChanged();
     }
     if (t.dataset.toggle) {
       state.browse[t.dataset.toggle] = t.checked;
