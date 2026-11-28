@@ -65,3 +65,9 @@ test("relic identity survives the game reassigning inventory handles between ses
   assert.deepEqual(a.relics.map((r) => r.key), b.relics.map((r) => r.key));
   assert.equal(new Set(a.relics.map((r) => r.key)).size, 2);
 });
+
+test("vessel slots match the game: the Forgotten Undertaker's Goblet's last deep slot takes any color", () => {
+  const gd = loadGameData();
+  const goblet = gd.nightfarers.flatMap((n) => n.vessels).find((v) => v.name === "Forgotten Undertaker's Goblet");
+  assert.deepEqual(goblet.slots, [3, 3, 1, 2, 3, 0]);
+});

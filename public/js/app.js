@@ -1,10 +1,11 @@
 // Relic Vault — main UI.
 import { SearchCancelled, cancelSearch, lastDiagnostics, searchCombos } from "./combo-client.js";
+import { cachedSearch } from "./search-cache.js";
 import { Color, EffectType, ItemType, RELIC_COLORS, createGameData, isSameGroup, isSameGroupAndEqualOrBetter } from "./game-data.js";
 import { availableEffects as computeAvailableEffects, buildCharacter } from "./model.js";
 import { archetypesOf } from "./archetypes.js";
 import { emptyBuild, familyName, familyOf, fitStacks, fromStored, newAvoid, newCategory, newWanted, orBetterFamily, ownPriorities, perStrength, signature, summary, toStored, wantsAnything } from "./builds.js";
-import { ATTACK_KINDS, ELEMENT_NAMES, METRICS, NO_RATE, STATUS_NAMES, WEAPON_TYPES, attackRows, explainAttack, rankRows, schoolNames, vitals } from "./combat.js";
+import { ATTACK_KINDS, ELEMENT_NAMES, METRICS, NO_RATE, STATUS_NAMES, WEAPON_TYPES, WINDOW, attackRows, explainAttack, rankRows, schoolNames, vitals } from "./combat.js";
 import { CATEGORIES, SITUATIONAL, categoryById, categoryEffects, memberStrength } from "./categories.js";
 import { DIMENSIONS, combine, effectValue } from "./effect-values.js";
 import { MAX_RANK, clampRank, importanceOf, rankForImportance, weightForRank } from "./priority.js";
@@ -779,13 +780,20 @@ async function runComboSearch() {
   try {
     const data = needsCombatData(b) ? await combatReady() : null;
     current();
+    let fresh = 0; // searches not remembered from before
     const { aims, ...found } = await findCombos({
       gd: state.gd, data: data || null, build: b, relics: character().relics, vessels: nightfarer().vessels,
       situational: SITUATIONAL[b.situational]?.factor ?? 0.5,
       cursePenalty: CURSE_PENALTY[b.cursePenalty]?.value ?? 0,
       membersOf: (c) => activeMembers(c, b),
       tick: async () => { await new Promise((r) => setTimeout(r)); current(); },
-      search: async (input) => { current(); const res = await searchCombos(input); current(); return res; },
+      search: async (input) => {
+        current();
+        const res = await cachedSearch(input, searchCombos);
+        if (!res.cached) fresh++;
+        current();
+        return res;
+      },
     });
     current();
     const result = {
@@ -795,6 +803,7 @@ async function runComboSearch() {
       entries: b.wanted.map((e) => ({ ...e, effect: state.gd.effectByKey(e.effectKey) })),
       avoided: b.avoid.map((x) => ({ ...x, effect: state.gd.effectByKey(x.effectKey) })),
       excludeDeep: !b.includeDeep,
+      remembered: fresh === 0,
     };
     if (data || !needsCombatData(b)) { // without the combat numbers it needed, don't remember it
       searchCache.set(key, { result, aims });
@@ -1265,7 +1274,7 @@ function renderComboResults() {
     html += `<div class="progress ${running ? "running" : ""}"><div></div></div>`;
     if (error) html += `<div class="error-box">Search failed: ${esc(error)} ${debugButton}</div>`;
     if (result && !running) {
-      html += `<p class="muted">Checked ${result.checked.toLocaleString()} combinations in ${result.ms.toLocaleString()} ms${result.remembered ? " (found earlier this visit, nothing changed since)" : ""}.</p>`;
+      html += `<p class="muted">Checked ${result.checked.toLocaleString()} combinations in ${result.ms.toLocaleString()} ms${result.remembered ? " (found before, nothing it uses changed since)" : ""}.</p>`;
       if (result.workerError) html += `<p class="muted">Ran without background workers (${esc(result.workerError)}). ${debugButton}</p>`;
     } else if (running) {
       html += `<p class="rs-loading stone">Loading - please wait.</p>`;
@@ -1406,6 +1415,8 @@ function perfRow(r, i, list, combo, comboIndex, result, data) {
       has("sustained") && r.fp > 0 && r.sustained < r.dps * 0.999 && "FP runs out",
       r.buildup > 0 && `${perfNumber(r.buildup)} ${STATUS_NAMES[r.status].toLowerCase()}`,
       r.fp > 0 && `${perfNumber(r.fp)} FP`,
+      r.stamina > 0 && `${perfNumber(r.stamina)} stamina`,
+      r.limit && !NO_RATE.has(r.key) && `${r.limit === "FP" ? "out of FP" : "short of stamina"} in ${WINDOW}s (${r.uses} use${r.uses === 1 ? "" : "s"}, ${perfNumber(r.rate)} DPS unlimited)`,
     ].filter(Boolean);
   // Goals measured alike (DPS + Sorceries) share a number
   const values = [...new Map(list.metrics.map((metric, k) => [metric, r.values[k]]))]
@@ -1594,7 +1605,8 @@ function comboCard(combo, i, result) {
     <div class="combo-body">${combatData() ? `<div class="perf" data-perf-panel="${i}"><p class="muted fine">Working out level 15 numbers…</p></div>` : ""}
     <div class="combo-relics${showRelics() ? "" : " closed"}">
       <button type="button" class="btn btn-ghost relics-btn" data-relics aria-expanded="${showRelics()}">${relicsLabel()}</button>
-      <p class="relic-line muted fine">${combo.relics.map((r, slot) => (r && !(slot >= 3 && result.excludeDeep) ? `<span class="rl c${r.color}" title="${esc(r.effects.flat().map((e) => e.name).join("\n"))}">${esc(r.name)}</span>` : "")).join("")}</p>
+      <p class="relic-line muted fine"><span class="rl-vessel">${esc(combo.vessel.name)}:</span>${combo.relics.map((r, slot) => (r && !(slot >= 3 && result.excludeDeep) ? `<span class="rl c${r.color}" title="${esc(r.effects.flat().map((e) => e.name).join("\n"))}">${esc(r.name)}</span>` : "")).join("")}</p>
+      <p class="relic-vessel fine" title="The vessel these relics go in: its slots, normal then deep">${esc(combo.vessel.name)} <span class="vslots">${combo.vessel.slots.map((c, s) => colorChip(c, s >= 3)).join("")}</span></p>
       <div class="combo-grid">${cells}</div>
     </div></div>
   </article>`;
@@ -1651,8 +1663,15 @@ function aroundBar(result) {
   const n = result.combos.filter((x) => shownAround(x, result)).length;
   const button = (id, html, title) => `<button type="button" data-around="${esc(id)}" aria-pressed="${(state.combo.onlyAround ?? "") === id}" title="${esc(title)}">${html}</button>`;
   return (result.around.length ? `<div class="around"><span class="muted fine">Built around</span><div class="segmented small">${button("", "Best", "The best combo for each first, best match first")}${result.around.map((p) => button(p.key, `${icon(p.rows[0].icon, p.rows[0].kind)} ${esc(p.label)}${p.reached && !p.extra ? ` <b>${perfNumber(p.reached)}</b>` : ""}`, p.rows.length > 1 ? `Averaged over: ${p.rows.map((r) => r.name).join(", ")}` : `Only combos built around ${p.label}${p.needs ? `, which takes ${p.needs}` : ""}`)).join("")}</div></div>` : "")
-    + `<p class="muted fine">${n} combo${n === 1 ? "" : "s"}${result.around.length && !state.combo.onlyAround ? ", the best for each first" : ""}</p>`;
+    + `<p class="muted fine">${n} combo${n === 1 ? "" : "s"}${result.around.length && !state.combo.onlyAround ? ", the best for each first" : ""}${generalAim(result)}</p>`;
 }
+/** With "… in general" picked: a button that makes the build always aim at it (its first damage goal), so it opens on those combos. */
+function generalAim(result) {
+  const plan = result.around.find((p) => p.key === state.combo.onlyAround && p.key.startsWith("any:") && p.extra);
+  const goal = plan && aimableGoal(state.combo.build);
+  return goal ? ` <button type="button" class="btn btn-ghost" data-aim-general="${esc(plan.key)}" data-aim-name="${esc(plan.label)}" title="Make this build always aim its ${esc(categoryById(goal.id)?.name ?? "")} goal at ${esc(plan.label.toLowerCase())}">Build for this</button>` : "";
+}
+const aimableGoal = (b) => (b?.categories ?? []).filter((c) => sliceOf(c.id) && !sliceOf(c.id).vital).sort((x, y) => x.rank - y.rank)[0] ?? null;
 
 const isItem = (aim) => aim.rows[0]?.kind === "item";
 const unitOf = (metric) => METRICS[metric]?.unit ?? { ehp: "effective HP", hp: "HP", fp: "FP", stamina: "stamina" }[metric];
@@ -1957,6 +1976,14 @@ function wireGlobalEvents() {
     }
     if (t.dataset.around !== undefined) { state.combo.onlyAround = t.dataset.around || null; return renderComboResults(); }
     if (t.dataset.unaim) { delete b.categories.find((c) => c.id === t.dataset.unaim).target; return comboChanged(); }
+    if (t.dataset.aimGeneral) {
+      const goal = aimableGoal(b);
+      if (!goal) return;
+      goal.target = { id: t.dataset.aimGeneral, name: t.dataset.aimName };
+      state.combo.onlyAround = null;
+      toast(`${b.name} now aims at ${t.dataset.aimName.toLowerCase()}`);
+      return comboChanged();
+    }
     if (t.dataset.aimAt) {
       // Build for this attack: the goal it was listed for aims at it (DPS or Single strike when there is none)
       b.categories ??= [];

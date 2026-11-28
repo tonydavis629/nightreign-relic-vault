@@ -34,14 +34,18 @@ const NEEDS_SPELL = new Set(["Golden Retaliation", "Carian Retaliation", "Thops'
 
 const CHARGED = ["r2", "r2b"], JUMP = ["jump", "jump2", "jumpb"], COUNTER = ["gc", "gcb"];
 export const FIGHT = 60; // seconds of "over a fight"
+export const WINDOW = 10; // seconds DPS is measured over: what the stamina and FP bars allow in that time
+// Stamina recovered per second at rest. The game's base speed isn't in the tables this reads; this is Elden Ring's (same engine),
+// and relics add to it (Improved Stamina Recovery +4, +6, +8)
+export const STAMINA_REGEN = 45;
 
 /**
  * What an attack can be measured by. value(row): 0 when it has none; `rate` measures leave out attacks that can't be repeated;
  * `trait` is the goal (categories.js) that asks for it.
  */
 export const METRICS = {
-  dps: { name: "DPS", unit: "DPS", trait: "attack", title: "Damage per second, repeating the attack or chain", rate: true, value: (r) => r.dps },
-  sustained: { name: "DPS over a fight", unit: "DPS over a fight", trait: "sustained", title: `DPS over ${FIGHT} seconds on one FP bar: spells and skills stop when it is empty`, rate: true, value: (r) => r.sustained },
+  dps: { name: "DPS", unit: "DPS", trait: "attack", title: `Damage per second over ${WINDOW} seconds of repeating the attack or chain, from full stamina and FP: out of stamina, you wait for it; out of FP, it stops`, rate: true, value: (r) => r.dps },
+  sustained: { name: "DPS over a fight", unit: "DPS over a fight", trait: "sustained", title: `The same over ${FIGHT} seconds on one FP bar: spells and skills stop when it is empty`, rate: true, value: (r) => r.sustained },
   burst: { name: "Full combo", unit: "per combo", trait: "burst", title: "Damage of one whole attack or chain", value: (r) => r.damage },
   perFp: { name: "Damage per FP", unit: "per FP", trait: "perFp", title: "Damage for each FP spent", value: (r) => (r.fp > 0 ? r.damage / r.fp : 0) },
   best: { name: "Biggest hit", unit: "per hit", trait: "strike", title: "The single strongest hit", value: (r) => r.best },
@@ -130,13 +134,103 @@ export function collectModifiers(gd, data, effects, nightfarer, situational) {
       // itself, not a situation in a fight
       const kills = found.per && perKill(effect);
       const m = kills ? { ...found, r: found.per[Math.min(kills.count, found.per.length) - 1], if: `with ${kills.count} ${kills.what} defeated (a typical run)` } : found;
-      const conditional = !kills && (Boolean(m.if) || Boolean(effectValue(effect)?.cond && !m.s && !m.st));
+      const onHit = m.sh !== undefined && m.r === undefined; // stamina back on landing a hit: DPS lands them
+      const earned = m.acc || (m.on && m.r !== undefined) || ALWAYS_UP.test(effect.name); // earned by the attack's own hits (see attackRows), or kept up all fight
+      const conditional = !kills && !onHit && !earned && (Boolean(m.if) || Boolean(effectValue(effect)?.cond && !m.s && !m.st));
       const amount = conditional ? situational : 1;
       if (amount > 0) mods.push({ ...m, amount, conditional, name: effect.name, why: m.if, ail: ailments(effect.name) });
     }
   }
   return mods;
 }
+
+/**
+ * Damage per second over `seconds` of repeating an attack from full stamina and FP: { dps, uses, limit }. Each use costs
+ * its stamina up front (none comes back during the attack itself, as in the game) and gives `back` stamina for its hits;
+ * short of stamina for the next one, you wait while it recovers. Out of FP, the attack stops. A use cut off by the end
+ * of the time counts in part. limit: "stamina" or "FP" when that is what held it back, else null.
+ */
+export function overTime(row, seconds, stamina, fpBar, back = 0) {
+  if (!(row.time > 0) || !(row.damage > 0)) return { dps: 0, uses: 0, limit: null };
+  const cost = Math.min(row.stamina ?? 0, stamina.bar);
+  let t = 0, st = stamina.bar, fp = fpBar, dealt = 0, uses = 0, waited = 0, limit = null;
+  while (t < seconds && uses < 10000) {
+    if (row.fp > 0 && fp + 1e-9 < row.fp) { limit = "FP"; break; }
+    if (st + 1e-9 < cost) {
+      if (!(stamina.regen > 0)) { limit = "stamina"; break; }
+      const wait = (cost - st) / stamina.regen;
+      t += wait;
+      waited += wait;
+      st = cost;
+      if (t >= seconds) break;
+    }
+    dealt += row.damage * Math.min(1, (seconds - t) / row.time);
+    st = Math.min(stamina.bar, st - cost + back);
+    fp -= row.fp;
+    t += row.time;
+    uses++;
+  }
+  if (!limit && waited > 0) limit = "stamina";
+  return { dps: dealt / seconds, uses, limit };
+}
+
+// "Successive attacks ..." (combat data acc). Points each hit adds, as the game counts them: light attacks 8, heavy 10,
+// charged heavies and guard counters 14; weapons that are all about light attacks get 6 for those and nothing for the rest.
+// Skills and spells: not known, so none.
+const LIGHT_ONLY = new Set([1, 35, 37, 61, 65, 87, 90, 91, 93, 94]);
+const HEAVY = new Set(["r2u", "r2ub", "jump2", "jumpb"]);
+const BIG = new Set(["r2", "r2b", "gc", "gcb"]);
+export function pointsPerHit(row) {
+  if (row.kind !== "weapon") return 0;
+  const light = !HEAVY.has(row.key) && !BIG.has(row.key);
+  if (LIGHT_ONLY.has(row.type)) return light ? 6 : 0;
+  return light ? 8 : HEAVY.has(row.key) ? 10 : 14;
+}
+
+/**
+ * What a hit-counting buff really gives an attack repeated for `seconds`, as the average rate over its hits. `acc`:
+ * [[points, rate, seconds it lasts, seconds per point lost]], one counter each. Hits are spread evenly over each use, with
+ * the waits for stamina between uses (as overTime); each hit adds its points to every counter, which first loses one for
+ * every `decay` seconds since its last gain; past its threshold, that tier's buff lasts from then on. A hit is dealt with
+ * the buffs already up.
+ */
+export function successiveRate(acc, row, hits, seconds, stamina, back = 0) {
+  const pts = pointsPerHit(row);
+  if (!pts || !(hits > 0) || !(row.time > 0)) return 1;
+  const counters = acc.map(() => ({ v: 0, at: 0 }));
+  const until = acc.map(() => -1);
+  const cost = Math.min(row.stamina ?? 0, stamina.bar);
+  const gap = row.time / hits;
+  let t = 0, st = stamina.bar, sum = 0, n = 0;
+  while (t < seconds && n < 20000) {
+    if (st + 1e-9 < cost) {
+      if (!(stamina.regen > 0)) break;
+      t += (cost - st) / stamina.regen;
+      st = cost;
+    }
+    for (let j = 0; j < hits; j++) {
+      const at = t + gap * (j + 0.5);
+      if (at >= seconds) break;
+      let rate = 1;
+      acc.forEach(([, r], k) => { if (until[k] >= at) rate = Math.max(rate, r); });
+      sum += rate;
+      n++;
+      acc.forEach(([need, , last, decay], k) => {
+        const c = counters[k];
+        if (decay > 0) c.v = Math.max(0, c.v - Math.floor((at - c.at) / decay));
+        c.v += pts;
+        c.at = at;
+        if (c.v >= need && last > 0) until[k] = at + last;
+      });
+    }
+    st = Math.min(stamina.bar, st - cost + back);
+    t += row.time;
+  }
+  return n ? sum / n : 1;
+}
+
+// Boosts that need a set-up kept up the whole fight without effort: counted in full, not as situations
+const ALWAYS_UP = /physical attacks boosted while assist effect from incantation is active/i; // a buff incantation, cast before the fight
 
 /** Kills a run typically has by level 15, for buffs that grow with each one (combat data `per`: the rate after 1, 2 ... kills). */
 export const PER_KILL = [
@@ -223,6 +317,8 @@ export function attackRows(gd, data, nightfarer, effects, situational = 0.5, onl
   const arts = [...new Set(effects.map((e) => data.startArts?.[e.id]).filter(Boolean))];
   const rows = [];
   const cache = new Map(); // weapons share few modifier sets, so remember multipliers per attack signature
+  const counted = mods.filter((m) => m.acc);
+  const earnedOnHit = mods.filter((m) => m.on && m.r !== undefined);
   const multipliers = (a) => {
     const key = `${a.kind}|${a.type}|${a.subs.join()}|${a.ails.join()}`;
     let v = cache.get(key);
@@ -231,7 +327,7 @@ export function attackRows(gd, data, nightfarer, effects, situational = 0.5, onl
       let poise = 1;
       const boosts = [];
       for (const m of mods) {
-        if ((m.r === undefined && m.p === undefined) || !applies(m, a)) continue;
+        if ((m.r === undefined && m.p === undefined) || m.acc || (m.on && m.r !== undefined) || !applies(m, a)) continue; // earned by hits: see finish
         for (let e = 0; e < 5; e++) rates[e] *= 1 + (rateOf(m, e) - 1) * m.amount;
         if (m.p) poise *= 1 + (m.p - 1) * m.amount;
         boosts.push(m);
@@ -240,7 +336,15 @@ export function attackRows(gd, data, nightfarer, effects, situational = 0.5, onl
     }
     return v;
   };
-  const fpBar = vitalsFrom(data, stats, mods).fp;
+  const bars = vitalsFrom(data, stats, mods);
+  const fpBar = bars.fp;
+  const stamina = {
+    bar: bars.stamina,
+    regen: STAMINA_REGEN + mods.reduce((x, m) => x + (m.rg && !m.conditional ? m.rg : 0), 0),
+    rate: mods.reduce((x, m) => x * (m.cs ? 1 + (m.cs - 1) * m.amount : 1), 1),
+    // Stamina back on landing hits: once per hit, but not again while the last one lasts
+    back: (time, landed) => mods.reduce((x, m) => x + (m.sh ? m.sh * m.amount * Math.min(landed, m.shd ? Math.max(1, Math.floor(time / m.shd)) : landed) : 0), 0),
+  };
   const relicAils = buildups.flatMap((m) => Object.keys(m.sb).map(Number));
   const finish = (row, hits, context) => {
     context.ails = [...Object.keys(context.status ?? {}).map(Number), ...relicAils];
@@ -269,9 +373,35 @@ export function attackRows(gd, data, nightfarer, effects, situational = 0.5, onl
       row.poise += ((h.pf ?? 0) + (h.pm ?? 0) * context.poise) * n * mul.poise;
       for (const m of mul.boosts) if (m.r === undefined || row.elements.some((x, e) => x > 0 && rateOf(m, e) !== 1)) boosts.set(m, (boosts.get(m) ?? 0) + 1);
     }
+    row.stamina = (row.sc ?? 0) * stamina.rate;
+    const landed = hits.reduce((x, h) => x + (h.n ?? 1), 0);
+    const back = stamina.back(row.time, landed);
+    // Boosts built up by landing hits, as far as this attack really builds them up over the 10 seconds
+    for (const m of counted) {
+      if (!applies(m, { kind: context.kind, type: context.type, subs: context.melee ? [MELEE] : [], ails: context.ails })) continue;
+      const f = successiveRate(m.acc, row, landed, WINDOW, stamina, back);
+      if (f <= 1.0005) continue;
+      row.damage *= f;
+      row.elements = row.elements.map((x) => x * f);
+      boosts.set({ ...m, r: f, why: `built up by its own hits: ${((f - 1) * 100).toFixed(1)}% on average over ${WINDOW}s` }, 1);
+    }
+    // Boosts a kind of hit gives for a while (a chain's final blow: +16% for 20s): an attack that lands one each time it is
+    // repeated, well within that, keeps it up; one that never does, doesn't get it
+    for (const m of earnedOnHit) {
+      const [kinds, lasts] = m.on;
+      if (!(lasts > row.time) || !hits.some((h) => h.s?.some((x) => kinds.includes(x)))) continue;
+      if (!applies(m, { kind: context.kind, type: context.type, subs: context.melee ? [MELEE] : [], ails: context.ails })) continue;
+      row.damage *= rateOf(m, 0);
+      row.elements = row.elements.map((x, e) => x * rateOf(m, e));
+      boosts.set({ ...m, why: `kept up by this attack's own ${SUB_NAMES[kinds[0]] ?? "hits"}` }, 1);
+    }
     row.boosts = [...boosts.keys()];
-    row.dps = row.damage / row.time;
-    row.sustained = row.fp > 0 ? Math.min(row.dps, (Math.floor(fpBar / row.fp) * row.damage) / FIGHT) : row.dps;
+    row.rate = row.damage / row.time; // with no stamina or FP limit
+    const ten = overTime(row, WINDOW, stamina, fpBar, back);
+    row.dps = ten.dps;
+    row.uses = ten.uses;
+    row.limit = ten.limit;
+    row.sustained = overTime(row, FIGHT, stamina, fpBar, back).dps;
     // Ailments: the weapon's own buildup and "Attacks inflict ..." relics
     row.buildup = 0;
     if (context.status) {
@@ -314,7 +444,7 @@ export function attackRows(gd, data, nightfarer, effects, situational = 0.5, onl
     for (const move of data.movesets[w.mv] ?? []) {
       const id = `w:${w.id}:${move.k}`;
       if (only && id !== only) continue;
-      finish({ ...base, id, icon: w.ic, kind: "weapon", move: w.aa ? "Shots" : data.moves[move.k], key: move.k, time: move.t, swings: move.n ?? 1, fp: 0 }, move.h,
+      finish({ ...base, id, icon: w.ic, kind: "weapon", move: w.aa ? "Shots" : data.moves[move.k], key: move.k, time: move.t, swings: move.n ?? 1, fp: 0, sc: (move.sc ?? 0) * (w.sr ?? 1) }, move.h,
         { kind: "weapon", type: w.t, power, poise: w.p, status: w.st ?? {}, melee: !w.aa });
     }
     // A starting armament also has the skill a relic puts on it
@@ -322,7 +452,7 @@ export function attackRows(gd, data, nightfarer, effects, situational = 0.5, onl
     for (const skill of new Set([data.skills[w.sk], ...given])) {
       const id = `k:${w.id}:${skill?.n}`;
       if (!skill || NEEDS_SPELL.has(skill.n) || (only && id !== only)) continue;
-      finish({ ...base, id, icon: skill.ic, art: skill.art, kind: "skill", move: skill.n, key: skill.stance ? "stance" : "skill", time: skill.t, swings: 1, fp: skill.fp * fpRate[2] }, skill.h,
+      finish({ ...base, id, icon: skill.ic, art: skill.art, kind: "skill", move: skill.n, key: skill.stance ? "stance" : "skill", time: skill.t, swings: 1, fp: skill.fp * fpRate[2], sc: (skill.sc ?? 0) * (w.sr ?? 1) }, skill.h,
         { kind: "weapon", type: w.t, power, poise: w.p, status: w.st ?? {}, melee: !w.aa });
     }
     if (w.g && (!only || only === `w:${w.id}:guard`)) {
@@ -340,7 +470,7 @@ export function attackRows(gd, data, nightfarer, effects, situational = 0.5, onl
       if (only && id !== only) continue;
       const windup = c.w ? c.w[0] + (c.w[1] - c.w[0]) * quick : 0;
       finish({ name: s.n, id, suited: good[s.k === "sorcery" ? 2 : 3], icon: s.ic, spell: s, power: catalyst.buff, windup, move: `${KINDS[s.k]}${CAST[c.k] ?? ""}`, key: c.k, kind: s.k, type: catalyst.w.t, weapon: catalyst.w, time: c.t + windup, swings: 1,
-        fp: c.fp * fpRate[s.k === "sorcery" ? 0 : 1] }, c.h,
+        fp: c.fp * fpRate[s.k === "sorcery" ? 0 : 1], sc: c.sc ?? 0 }, c.h,
       { kind: s.k, type: catalyst.w.t, subs: s.s, power: (h, e) => (h.f?.[e] ?? 0) * catalyst.buff, poise: 0 });
     }
   }

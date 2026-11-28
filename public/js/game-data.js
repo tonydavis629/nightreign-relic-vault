@@ -71,7 +71,7 @@ export function createGameData(json, mmv = null, stacking = null) {
     return placeholder;
   }
 
-  const nightfarers = json.nightfarers.map((nf) => Object.freeze({ ...nf, vessels: nf.vessels.map((v) => Object.freeze(v)) }));
+  const nightfarers = json.nightfarers.map((nf) => Object.freeze({ ...nf, vessels: nf.vessels.map((v) => Object.freeze(fixVessel(v))) }));
   const recommended = {};
   for (const nf of nightfarers) {
     // Upstream expands stackable recommended effects to "this level or better"
@@ -101,6 +101,17 @@ export function createGameData(json, mmv = null, stacking = null) {
     stackableHigherLevel,
     source: json.source,
   };
+}
+
+// Vessel slots that upstream's hand-written list gets wrong, checked against the game's own AntiqueStandParam (same in
+// vanilla and More Map Variations): [what upstream has, what the game has]. A fix only applies while the data is still wrong.
+const VESSEL_FIXES = {
+  "Forgotten Undertaker's Goblet": [[Color.Yellow, Color.Yellow, Color.Red, Color.Blue, Color.Yellow, Color.Green],
+    [Color.Yellow, Color.Yellow, Color.Red, Color.Blue, Color.Yellow, Color.Any]],
+};
+function fixVessel(v) {
+  const fix = VESSEL_FIXES[v.name];
+  return fix && v.slots.join() === fix[0].join() ? { ...v, slots: [...fix[1]] } : v;
 }
 
 export function isSameGroup(a, b) {

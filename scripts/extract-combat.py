@@ -430,6 +430,28 @@ class Extract:
             return []
         return None
 
+    def stamina(self, events, variation, skill=False):
+        """Stamina an animation's attacks cost: each attack behaviour it starts (the same events swings() counts) costs its
+        BehaviorParam stamina once, however many hitboxes it has."""
+        B = self.p("BehaviorParam_PC")
+        total, last = 0, {}
+        for t, s, e, p in sorted(events, key=lambda x: x[1]):
+            if t not in (1, 2):
+                continue
+            judge = struct.unpack_from("<i", p, 8)[0]
+            if not 0 <= judge < 9000 or (t == 2 and not skill and judge < 3000):
+                continue
+            if judge in last and s < last[judge]:
+                continue  # another hitbox of the same swing
+            last[judge] = e
+            series, j = (3, judge - 3000) if judge >= 3000 else (1, judge)
+            for v in dict.fromkeys((variation, variation // 100 * 100, 0)):
+                row = series * 100000000 + v * 1000 + j
+                if row in B:
+                    total += max(0, B.get(row, "stamina"))
+                    break
+        return total
+
     def swings(self, events, variation, skill=False):
         """[(frame, hits)] for the melee hits and projectiles of an animation. Hitboxes that start together are one swing (strongest kept)."""
         found = []
@@ -486,7 +508,7 @@ class Extract:
         cats = [c for c in (special, motion) if c]
         out = []
         for key, label, anims, chained in MOVES:
-            hits, time, steps, first = [], 0.0, 0, None
+            hits, time, steps, first, cost = [], 0.0, 0, None, 0
             if ammo is not None and key not in ("r1", "r1b"):
                 continue
             for a in anims:
@@ -512,14 +534,17 @@ class Extract:
                         break
                 hits += [h for _, hs in found for h in hs]
                 time += lead + seconds(events, end)
+                cost += self.stamina(events, variation) if ammo is None else 0
                 steps += 1
                 restart = steps == 1 and key in FIRST and ammo is None and self.cancel(events, last, (4,))
                 if restart:
-                    first = {"k": FIRST[key][0], "t": num(lead + seconds(events, restart)), "h": list(hits)}
+                    first = {"k": FIRST[key][0], "t": num(lead + seconds(events, restart)), "h": list(hits), **({"sc": cost} if cost else {})}
                 if not chained:
                     break
             if steps:
                 move = {"k": key, "t": num(time), "h": hits}
+                if cost:
+                    move["sc"] = cost
                 if steps > 1:
                     move["n"] = steps
                 out.append(move)
@@ -543,6 +568,8 @@ class Extract:
             if end is None:
                 continue
             best = {"k": "skill", "t": num(seconds(events, end)), "h": [h for _, hs in found for h in hs]}
+            if (cost := self.stamina(events, variation, skill=True)):
+                best["sc"] = cost
             break
         if not best:
             return None
@@ -594,7 +621,7 @@ class Extract:
                 held, _ = self.cast(found[45012], refs)
                 length = max((e for t, s, e, p in found[45012] if e < 600), default=0)
                 if held and length > 5:
-                    spell["c"].append({"k": "held", "t": num(seconds(found[45012], length)), "h": held, "fp": loop})
+                    spell["c"].append({"k": "held", "t": num(seconds(found[45012], length)), "h": held, "fp": loop, "sc": max(0, M.get(m, "stamina"))})
                 plans = []
             elif 45011 in found and self.cast(found[45011], refs)[0]:
                 plans = [("tap", (45011, 45021, 45031), 0), ("charged", (45010, 45020, 45030), M.get(m, "mp_charge"))]
@@ -614,7 +641,8 @@ class Extract:
                     early = next((s for t, s, e, p in events if t == 300 and struct.unpack_from("<HH", p) == (29, 5) and last <= s <= end), end)
                     hits, time, quick, casts = hits or got, time + seconds(events, end), quick + seconds(events, early), casts + 1
                 if casts:
-                    c = {"k": name, "t": num(quick / casts), "h": hits, "fp": spell["fp"] + max(extra, 0)}
+                    c = {"k": name, "t": num(quick / casts), "h": hits, "fp": spell["fp"] + max(extra, 0),
+                         "sc": max(0, M.get(m, "stamina")) + (max(0, M.get(m, "stamina_charge")) if name == "charged" else 0)}
                     slow, fast = windup or (0, 0)
                     c["w"] = [num((slow + time - quick) / casts), num(fast / casts)]
                     spell["c"].append(c)
@@ -649,6 +677,8 @@ class Extract:
                 "ae": W.get(w, "attackElementCorrectId"), "p": num(W.get(w, "saWeaponDamage") * R.get(top, "saWeaponAtkRate")),
                 "b": num(R.get(top, "baseAtkRate")),
             }
+            if abs(W.get(w, "staminaConsumptionRate") - 1) > 1e-4:
+                weapon["sr"] = num(W.get(w, "staminaConsumptionRate"))
             if W.get(w, "enableGuard"):
                 weapon["g"] = [num(W.get(w, f"{g}GuardCutRate") * R.get(top, f"{r}GuardCutRate")) for g, r in zip(GUARD, ("physics", "magic", "fire", "thunder", "dark"))]
                 weapon["gb"] = num(W.get(w, "staminaGuardDef") * R.get(top, "staminaGuardDefRate"))
@@ -773,6 +803,14 @@ class Extract:
         taken = [num(g(f)) for f in ("slashDamageCutRate", "magicDamageCutRate", "fireDamageCutRate", "thunderDamageCutRate", "darkDamageCutRate")]
         if any(abs(v - 1) > 1e-4 and v > 0 for v in taken):
             m["n"] = taken
+        if g("staminaRecoverChangeSpeed"):
+            m["rg"] = g("staminaRecoverChangeSpeed")  # stamina recovered per second, added
+        if abs(g("consumeStaminaRate") - 1) > 1e-4 and g("consumeStaminaRate") > 0:
+            m["cs"] = num(g("consumeStaminaRate"))
+        if g("changeStaminaPoint") < 0:
+            m["sh"] = -g("changeStaminaPoint")  # stamina given back (each time it triggers: on landing a hit)
+            if g("effectEndurance") > 0:
+                m["shd"] = num(g("effectEndurance"))  # it can't trigger again while it lasts
         for key, f in (("po", "toughnessDamageCutRate"), ("cd", "characterSkillCooldownReduction"), ("ul", "ultimateArtGauge")):
             if abs(g(f) - 1) > 1e-4 and g(f) > 0:
                 m[key] = num(g(f))
@@ -833,10 +871,10 @@ class Extract:
             if i not in A:
                 continue
             mods, seen = [], set()
-            queue = [(A.get(i, f), False) for f in ("passiveSpEffectId_1", "passiveSpEffectId_2", "passiveSpEffectId_3", "permanentSpEffectId")]
+            queue = [(A.get(i, f), False, None) for f in ("passiveSpEffectId_1", "passiveSpEffectId_2", "passiveSpEffectId_3", "permanentSpEffectId")]
             scripted = A.get(i, "permanentSpEffectId")  # applied by the game's scripts, e.g. on a kill
             while queue:
-                row, chained = queue.pop(0)
+                row, chained, via = queue.pop(0)
                 if row <= 0 or row in seen or row not in S or len(seen) > 24:
                     continue
                 seen.add(row)
@@ -849,10 +887,14 @@ class Extract:
                     # A triggered drop in attack power is something done to the enemy
                     if max(m["r"] if isinstance(m.get("r"), list) else [m.get("r", 1)]) < 1 or not set(m) - {"if", "s", "so", "in", "w", "t"}:
                         m = None
+                    # Given by landing a hit of these kinds (chain finishers ...): on: [[kinds], seconds it lasts]
+                    elif via:
+                        m["on"] = [via, round(S.get(row, "effectEndurance"), 3)]
                 if m:
                     mods.append(m)
+                hit_by = [x for x in (S.get(row, f"magicSubCategoryChange{k}") for k in (1, 2, 3)) if x > 0]
                 for f in ("replaceSpEffectId", "cycleOccurrenceSpEffectId", "atkOccurrenceSpEffectId", "accumuOverFireId", "applyIdOnGetSoul"):
-                    queue.append((S.get(row, f), True))
+                    queue.append((S.get(row, f), True, hit_by if f == "atkOccurrenceSpEffectId" and hit_by else None))
             # "Successive attacks ..." climbs through tiers that replace each other: keep the top one
             tiers = collections.defaultdict(list)
             for m in mods:
@@ -861,6 +903,21 @@ class Extract:
             for same in tiers.values():
                 top = max(same, key=lambda m: max(m["r"]) if isinstance(m["r"], list) else m["r"])
                 mods = [m for m in mods if m is top or not any(m is x for x in same)]
+                # Its tiers come from hit counters: each passive counts points per hit, loses one every motionInterval
+                # seconds without a gain, and past its threshold gives its tier's buff for a while. acc: [[points, rate,
+                # seconds the buff lasts, seconds per point lost]]
+                acc = []
+                for f in ("passiveSpEffectId_1", "passiveSpEffectId_2", "passiveSpEffectId_3"):
+                    p = A.get(i, f)
+                    if p not in S or S.get(p, "accumuOverVal") <= 0:
+                        continue
+                    fire = S.get(p, "accumuOverFireId")
+                    fm = self.modifier(fire) if fire in S else None
+                    if fm and "r" in fm:
+                        rate = max(fm["r"]) if isinstance(fm["r"], list) else fm["r"]
+                        acc.append([S.get(p, "accumuOverVal"), round(rate, 4), round(S.get(fire, "effectEndurance"), 3), round(S.get(p, "motionInterval"), 3)])
+                if len(acc) >= 2:
+                    top["acc"] = sorted(acc)
             hit = A.get(i, "onHitSpEffect")
             on_hit = self.modifier(hit) if hit in S else None
             if on_hit and "sb" in on_hit:

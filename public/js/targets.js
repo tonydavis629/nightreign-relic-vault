@@ -49,6 +49,7 @@ export function sliceOf(id) {
   if (HIT_KEYS[id]) return { metric: "best", keys: HIT_KEYS[id] };
   if (AILMENT[id] !== undefined) return { metric: "dps", status: AILMENT[id] };
   if (id === "weaponSkill") return { metric: "dps", kind: "skill" };
+  if (id === "fastAttacks") return { metric: "dps", chains: true };
   if (id === "stance") return { metric: "poise" };
   if (ELEMENT[id] !== undefined) return { metric: "dps", element: ELEMENT[id] };
   if (id === "sorcery" || id === "incantation") return { metric: "dps", kind: id };
@@ -60,10 +61,12 @@ export function sliceOf(id) {
 export const inSlice = (s, r) => (r.kind === "item") === (s.items !== undefined) && (s.items === undefined || s.items.includes(r.item)) && (s.kind === undefined || r.kind === s.kind)
   && (s.element === undefined || r.elements[s.element] >= r.damage * 0.4)
   && (s.keys === undefined || s.keys.includes(r.key))
+  && (!s.chains || (r.kind === "weapon" && r.swings > 1 && !RESTARTS.has(r.key)))
   && (s.status === undefined || r.builds?.[s.status] > 0)
   && (s.type === undefined || ((r.kind === "weapon" || r.kind === "skill") && WEAPON_TYPES[r.type] === s.type))
   && valueOf(r, s.metric) > 0 && (!METRICS[s.metric].rate || (r.dps > 0 && !NO_RATE.has(r.key))); // a single hit may need a set-up, a rate may not
 const valueOf = (r, metric) => METRICS[metric].value(r);
+const RESTARTS = new Set(["r1f", "r1bf"]); // the first swing over and over: not a chain
 const family = (r) => (r.kind === "skill" ? "weapon" : r.kind);
 const FAMILY = { weapon: "Weapons", sorcery: "Sorceries", incantation: "Incantations" };
 /** Anything goes with these traits: they join whatever the others aim at. */
@@ -201,6 +204,11 @@ async function plansFor(g, max, ctx) {
   const own = g.rows.filter((r) => r.kind === "weapon" && r.weapon.h && r.weapon.sp === undefined && !/shield/i.test(WEAPON_TYPES[r.type]));
   const original = own.filter((r) => r.weapon.id % 1000000 === 750000);
   const starting = bestPer(original.length ? original : own, (r) => r.weapon.h, value).map((r) => ({ ...single(r), extra: true }));
+
+  // A goal built for attacks in general on purpose (target "any:weapon" ...): that plan alone
+  const aimedAt = g.cats.map((c) => c.target?.id).find((id) => id?.startsWith("any:"));
+  const pick = aimedAt && general.find((p) => p.key === aimedAt);
+  if (pick) return [{ ...pick, extra: false }];
 
   const order = max <= MIXED_PLANS ? [winners[0], general[0] ?? starting[0], starting[0], winners[1]] : [...winners, ...general.slice(0, 2), ...starting];
   const out = [];

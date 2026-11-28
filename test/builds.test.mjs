@@ -176,3 +176,10 @@ test("a per-strength family saved as 'this strength or stronger' gets a row per 
     ["attackPowerUpWhenFacingPoisonAfflictedEnemyPlus2", 0, 1, 4],
   ]);
 });
+
+test("Partial HP Restoration's strengths are a per-strength family: each strength counts once, together they add up", () => {
+  const plus1 = effectBySlug(gd, "partialHPRestorationUponPostDamageAttacksPlus1");
+  const family = familyOf(gd, plus1);
+  assert.ok(family && family.length === 3, "basic, +1, +2");
+  assert.ok(family.every((e) => !e.stacks));
+});

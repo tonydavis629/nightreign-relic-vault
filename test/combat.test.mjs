@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
-import { METRICS, vitals, attackRows, collectModifiers, describeModifier, explainAttack, rankRows } from "../public/js/combat.js";
+import { METRICS, vitals, attackRows, collectModifiers, describeModifier, explainAttack, overTime, rankRows } from "../public/js/combat.js";
 import { aimStrengths, effectStrengths, planTargets, sliceOf } from "../public/js/targets.js";
 import { searchEntries } from "../public/js/builds.js";
 import { findCombos } from "../public/js/balance.js";
@@ -47,7 +47,8 @@ test("attack power at level 15: base x upgrade x (1 + scaling), by hand for Wyld
   const r = find(run(WYLDER), "Wylder's Greatsword", "R1 chain");
   near(r.ar, 80 * 1.79 * (1 + 0.54 * str + 0.44 * dex), "attack power");
   near(r.damage, r.ar * (1 + 1.01 + 1.02 + 1.1), "four swings");
-  near(r.dps, r.damage / r.time);
+  near(r.rate, r.damage / r.time);
+  assert.ok(r.dps <= r.rate + 1e-9, "stamina can only hold it back");
   assert.ok(!run(RECLUSE).some((x) => x.name === "Wylder's Greatsword"), "only its own Nightfarer gets it");
 });
 
@@ -82,7 +83,10 @@ test("stacking, attributes and situational boosts", () => {
   // A curse that builds rot on yourself is not rot on your attacks; "Attacks Inflict Rot" is
   const rot = (names) => find(run(WYLDER, names, 1), "Wylder's Greatsword", "R1 chain").buildup;
   assert.equal(rot([]), 0);
-  near(ratio(WYLDER, ["Successive Attacks Boost Attack Power"], ...gs, "damage", 1), 1.09, "the top tier, not all of them");
+  // Built up by the attack's own hits, so a greatsword gets some of it, not the top tier, situational or not
+  const successive = (s) => ratio(WYLDER, ["Successive Attacks Boost Attack Power"], ...gs, "damage", s);
+  assert.ok(successive(1) > 1.005 && successive(1) < 1.09, `${successive(1)}`);
+  near(successive(0), successive(1), "not a situation");
   for (const m of Object.entries(data.effects)) {
     const name = gd.effectFromId(Number(m[0]))?.name ?? "";
     if (m[1].some((x) => x.sb)) assert.match(name, /^Attacks Inflict|^Attack/i, name);
@@ -381,7 +385,34 @@ test("over a fight, FP runs out", () => {
   const magma = rows.find((r) => r.name === "Roiling Magma" && r.key === "tap"), slicer = rows.find((r) => r.name === "Carian Slicer" && r.key === "tap");
   assert.ok(magma.dps > slicer.dps && magma.sustained < slicer.sustained);
   const sword = find(run(WYLDER), "Wylder's Greatsword", "R1 chain");
-  near(sword.sustained, sword.dps, "weapons cost none");
+  assert.ok(sword.sustained <= sword.dps + 1e-9, "weapons cost no FP, but stamina runs low over a fight too");
+});
+
+test("DPS over 10 seconds: stamina is paid up front and waited for, FP stops the attack", () => {
+  const row = { time: 1, damage: 100, stamina: 30, fp: 0 };
+  // 90 stamina: three uses, then wait a second for each next one (30 per second): 6 uses in 10 s
+  const tired = overTime(row, 10, { bar: 90, regen: 30 }, 100);
+  near(tired.dps, 60);
+  assert.equal(tired.uses, 6);
+  assert.equal(tired.limit, "stamina");
+  // Stamina back for its hits (30) covers the cost: no waiting
+  near(overTime(row, 10, { bar: 90, regen: 30 }, 100, 30).dps, 100);
+  // 100 FP at 30 a use: three uses, then nothing
+  const spell = overTime({ ...row, stamina: 0, fp: 30 }, 10, { bar: 90, regen: 30 }, 100);
+  near(spell.dps, 30);
+  assert.equal(spell.limit, "FP");
+});
+
+test("stamina relics raise the DPS of attacks that run out, and only those", () => {
+  // "Improved Stamina Recovery" (+8 a second) has a relic id outside the range relic() looks in
+  const id = Object.keys(data.effects).map(Number).find((i) => data.effects[i].some((m) => m.rg === 8));
+  const regen = [{ id, effect: gd.effectFromId(id) }];
+  const rows = run(WYLDER), faster = attackRows(gd, data, WYLDER, regen, 0).rows;
+  const same = (r) => faster.find((x) => x.id === r.id);
+  const limited = find(rows, "Wylder's Greatsword", "Two-handed charged R2");
+  assert.equal(limited.limit, "stamina", `${limited.stamina} stamina per use`);
+  assert.ok(rows.filter((r) => r.limit === "stamina").some((r) => same(r).dps > r.dps * 1.01), "faster recovery: more uses in 10 s");
+  for (const r of rows.filter((x) => x.limit === null && x.dps > 0)) near(same(r).dps, r.dps, `${r.name} ${r.move} never runs short`);
 });
 
 test("defenses: damage taken, effective HP", () => {
@@ -405,4 +436,44 @@ test("First R1 (repeated): the chain's first swing alone, the only hit Improved 
   assert.ok(first.time > 0 && first.time < chain.time);
   near(ratio(WYLDER, ["Improved Initial Standard Attack"], "Dagger", "First R1 (repeated)"), 1.15);
   assert.ok(ratio(WYLDER, ["Improved Initial Standard Attack"], "Dagger", "R1 chain") < 1.05, "a sixth of the chain");
+});
+
+test("successive attacks build up only as fast as the attack lands hits", async () => {
+  const { successiveRate, pointsPerHit } = await import("../public/js/combat.js");
+  const acc = [[17, 1.05, 1.5, 0.5], [30, 1.065, 1.5, 0.3], [45, 1.09, 1.5, 0.3]];
+  const stamina = { bar: 1e9, regen: 0 };
+  const dagger = { kind: "weapon", type: 1, key: "r1", time: 3, stamina: 0 };
+  const colossal = { kind: "weapon", type: 7, key: "r1", time: 6, stamina: 0 };
+  assert.equal(pointsPerHit(dagger), 6);
+  assert.equal(pointsPerHit({ ...dagger, key: "r2u" }), 0, "a dagger's heavies don't count");
+  assert.equal(pointsPerHit({ ...colossal, key: "r2" }), 14);
+  const fast = successiveRate(acc, dagger, 6, 10, stamina); // a hit every 0.5s
+  const slow = successiveRate(acc, colossal, 3, 10, stamina); // a hit every 2s
+  assert.ok(fast > 1.04 && fast < 1.09, `fast ${fast}`);
+  assert.ok(slow < 1.01, `slow ${slow}`);
+  assert.equal(successiveRate(acc, { ...dagger, kind: "sorcery" }, 6, 10, stamina), 1);
+});
+
+test("a chain's final blow keeps its boost up for chains only, situational or not", () => {
+  const finisher = ["[Undertaker] Attack power increased by landing the final blow of a chain attack"];
+  const UNDERTAKER = 9;
+  const chain = attackRows(gd, data, UNDERTAKER, [], 0).rows.find((r) => r.kind === "weapon" && r.key === "r1" && r.swings > 1);
+  const r2 = attackRows(gd, data, UNDERTAKER, [], 0).rows.find((r) => r.kind === "weapon" && r.key === "r2u");
+  near(ratio(UNDERTAKER, finisher, chain.name, chain.move, "damage", 0), 1.16, "chain");
+  near(ratio(UNDERTAKER, finisher, r2.name, r2.move, "damage", 1), 1, "an R2 lands no final blow");
+});
+
+test("a non-stacking effect: a second copy of one strength does nothing, different strengths add up", () => {
+  // Stamina back on landing hits: modelled, non-stacking, in strengths
+  const [base, plus1] = relic("Stamina Recovery upon Landing Attacks", "Stamina Recovery upon Landing Attacks +1");
+  assert.equal(base.effect.stacks, false);
+  assert.equal(base.effect.group, plus1.effect.group);
+  const n = (list) => collectModifiers(gd, data, list, WYLDER, 1).length;
+  assert.equal(n([base, base]), n([base]), "two copies of one strength");
+  assert.equal(n([base, plus1]), n([base]) + n([plus1]), "two strengths");
+  // Partial HP Restoration upon Post-Damage Attacks works the same way (community stacking sheet)
+  const partial = ["partialHpRestorationUponPostDamageAttacks", "partialHPRestorationUponPostDamageAttacksPlus1", "partialHPRestorationUponPostDamageAttacksPlus2"]
+    .map((slug) => gd.effectsByKey.find((e) => e?.slug === slug));
+  assert.ok(partial.every((e) => e.stacks === false && e.group === partial[0].group));
+  assert.deepEqual(partial.map((e) => e.level), [0, 1, 2]);
 });

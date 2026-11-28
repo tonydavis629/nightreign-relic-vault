@@ -189,8 +189,9 @@ const RULES = [
     match: /post-damage|taking (attacks|damage)|damage (is )?taken|knocked back|hit with character skill|endure/, not: /buildup|more damage taken/ },
   { id: "fullHp", name: "Staying at full HP", also: "no hit", match: /at full hp/ },
   { id: "lowHp", name: "Fighting at low HP", also: "red hp clutch", match: /\blow hp\b|hp is low/ },
-  { id: "fastAttacks", dim: "dmg", name: "Fast & successive attacks", also: "combo chain multi-hit",
-    match: /successive|chain attack|upon landing attacks|initial standard/ },
+  // Also a goal to aim at: weapons played as whole chains, never re-starting on the first swing (targets.js)
+  { id: "fastAttacks", dim: "dmg", name: "Chains & successive attacks", also: "combo chain multi-hit fast",
+    match: /successive|chain attack|upon landing attacks/ },
   { id: "moveAttacks", dim: "dmg", name: "Running, rolling & backstep attacks", also: "dash", match: /(dash|rolling|backstep) ?(attacks?|s\b)|backsteps|surge sprint landings/ },
   { id: "counter", dim: "dmg", name: "Thrusting counters", also: "counterattack pierce", match: /thrusting counter/ },
   { id: "roar", dim: "dmg", name: "Roars & breath", also: "dragon communion bestial", match: /roar & breath|\broar/ },
