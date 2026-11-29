@@ -1363,7 +1363,7 @@ function localText() {
   }
   return state.localText[which];
 }
-const KIND_MARK = { weapon: "⚔", skill: "✦", sorcery: "✧", incantation: "☼" };
+const KIND_MARK = { weapon: "⚔", skill: "✦", sorcery: "✧", incantation: "☼", charSkill: "❖", ult: "✺", crit: "✚" };
 const icon = (id, kind, cls = "") => `<span class="picon ${cls}">${localText() && id ? `<img data-icon src="local/icons/item-${id}.png" alt="" loading="lazy" />` : ""}<i>${KIND_MARK[kind] ?? "◆"}</i></span>`;
 const effectIcon = (data, id) => (localText() && data.effectIcons?.[id] ? `<img data-icon class="eicon" src="local/icons/status-${data.effectIcons[id]}.png" alt="" loading="lazy" />` : `<span class="eicon">◆</span>`);
 
@@ -1431,7 +1431,9 @@ function perfRow(r, i, list, combo, comboIndex, result, data) {
     : [
       !has("dps") && !NO_RATE.has(r.key) && `${perfNumber(r.dps)} DPS`,
       !has("burst") && `${perfNumber(r.damage)} damage${r.swings > 1 ? ` in ${r.swings} swings` : ""}`,
-      r.key === "stance" ? "from a stance" : `${r.time.toFixed(2)}s`,
+      r.restage ? `${Math.round(r.restage.rate * 100)}% of ${perfNumber(r.restage.burst)} (${r.restage.move}, best ${r.restage.window}s) replayed every ${r.cooldown.toFixed(1)}s; window assumed`
+        : r.cooldown > 0 ? `every ${r.cooldown.toFixed(1)}s (cooldown)` : r.key === "ult" ? "per Ultimate Art" : r.kind === "crit" ? `per ${r.key === "backstab" ? "backstab" : "critical hit"}${r.weapon.cm ? `, ×${r.weapon.cm} critical` : ""}`
+        : r.key === "stance" ? "from a stance" : `${r.time.toFixed(2)}s`,
       r.poise > 0 && `${perfNumber(r.poise)} poise`,
       has("sustained") && r.fp > 0 && r.sustained < r.dps * 0.999 && "FP runs out",
       r.buildup > 0 && `${perfNumber(r.buildup)} ${STATUS_NAMES[r.status].toLowerCase()}`,

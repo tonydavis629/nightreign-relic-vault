@@ -22,13 +22,22 @@ export const WEAPON_TYPES = {
   67: "Medium shield", 69: "Greatshield", 87: "Torch", 90: "Hand-to-hand", 91: "Perfume bottle", 92: "Thrusting shield", 93: "Beast claw",
   94: "Backhand blade", 95: "Light greatsword", 96: "Great katana",
 };
-const KINDS = { weapon: "Weapon", skill: "Skill", sorcery: "Sorcery", incantation: "Incantation" };
+const KINDS = { weapon: "Weapon", skill: "Skill", sorcery: "Sorcery", incantation: "Incantation", charSkill: "Character skill", ult: "Ultimate Art", crit: "Critical hit" };
+// Kinds of attack made with a weapon in hand, whose rows are per weapon
+export const WEAPON_KINDS = new Set(["weapon", "skill", "charSkill", "ult", "crit"]);
 export { KINDS as ATTACK_KINDS };
 const CAST = { tap: "", charged: " (charged)", held: " (held)" };
 const STAFF = 57, SEAL = 61;
 
 // Attacks that need a set-up each time (a block, a jump, a run): their damage is real, a rate per second isn't
-export const NO_RATE = new Set(["gc", "gcb", "run", "jump", "jump2", "jumpb", "stance"]);
+// Ultimate Arts (a gauge filled by fighting), critical hits (a stagger or a back to hit) and skills that have no cooldown (a stance,
+// a resource) are the same: damage per use, no rate
+export const NO_RATE = new Set(["gc", "gcb", "run", "jump", "jump2", "jumpb", "stance", "ult", "crit", "backstab", "cskillx"]);
+// Restage (Duchess): replays the damage enemies took in the last seconds, at this share. The game does it in code; the share
+// (her relic "Improved Character Skill Attack Power" makes it 0.6) is in the data, the base and the window are players' figures.
+export const RESTAGE_RATE = 0.5;
+export const RESTAGE_WINDOW = 2;
+const CRIT_KEYS = new Set(["crit", "backstab"]);
 // Skills that only strike after absorbing a spell
 const NEEDS_SPELL = new Set(["Golden Retaliation", "Carian Retaliation", "Thops's Barrier"]);
 
@@ -276,7 +285,7 @@ function applies(m, a) {
   // situational boosts are counted in full, which takes every condition as met)
   if (m.wt && m.wt !== a.type) return false;
   if (m.ail?.length && m.amount < 1 && !m.ail.some((i) => a.ails.includes(i))) return false;
-  if (m.crit) return false; // critical hits (ripostes, backstabs) are not listed
+  if (m.crit) return Boolean(a.crit); // "Improved Critical Hits": ripostes and backstabs only
   if (m.s && !m.s.some((x) => a.subs.includes(x) && !(a.kind === "weapon" && ITEM_SUBS.has(x)))) return false;
   if (m.t && m.t !== a.type) return false;
   if (a.kind === "item") return Boolean(m.s) || !m.w; // their own boosts, and those for any attack
@@ -369,8 +378,12 @@ export function attackRows(gd, data, nightfarer, effects, situational = 0.5, onl
   const cache = new Map(); // weapons share few modifier sets, so remember multipliers per attack signature
   const counted = mods.filter((m) => m.acc);
   const earnedOnHit = mods.filter((m) => m.on && m.r !== undefined);
+  const reprises = mods.filter((m) => m.kr > 0);
+  const moves = data.heroMoves?.[nightfarer] ?? {};
+  const cooldown = (moves.skill?.cd ?? 0) * mods.reduce((x, m) => x * (m.cd ? 1 + (m.cd - 1) * m.amount : 1), 1);
+  const restage = hero === "Duchess" ? Math.max(RESTAGE_RATE, ...mods.filter((m) => m.ks > 0).map((m) => m.ks)) : 0;
   const multipliers = (a) => {
-    const key = `${a.kind}|${a.type}|${a.subs.join()}|${a.ails.join()}`;
+    const key = `${a.kind}|${a.type}|${a.subs.join()}|${a.ails.join()}|${a.crit ? 1 : 0}`;
     let v = cache.get(key);
     if (!v) {
       const rates = [1, 1, 1, 1, 1];
@@ -408,7 +421,7 @@ export function attackRows(gd, data, nightfarer, effects, situational = 0.5, onl
     for (const h of hits) {
       const n = h.n ?? 1;
       const subs = [...new Set([...(h.s ?? []), ...(context.subs ?? []), ...(context.melee && h.m !== undefined ? [MELEE] : [])])];
-      const mul = multipliers({ kind: context.kind, type: context.type, subs, ails: context.ails });
+      const mul = multipliers({ kind: context.kind, type: context.type, subs, ails: context.ails, crit: context.crit });
       let one = 0;
       const elements = [0, 0, 0, 0, 0];
       for (let e = 0; e < 5; e++) {
@@ -431,7 +444,7 @@ export function attackRows(gd, data, nightfarer, effects, situational = 0.5, onl
     const back = stamina.back(row.time, landed);
     // Boosts built up by landing hits, as far as this attack really builds them up over the 10 seconds
     for (const m of counted) {
-      if (!applies(m, { kind: context.kind, type: context.type, subs: context.melee ? [MELEE] : [], ails: context.ails })) continue;
+      if (context.crit || !applies(m, { kind: context.kind, type: context.type, subs: context.melee ? [MELEE] : [], ails: context.ails })) continue;
       const f = successiveRate(m.acc, row, landed, WINDOW, stamina, back);
       if (f <= 1.0005) continue;
       row.damage *= f;
@@ -447,6 +460,15 @@ export function attackRows(gd, data, nightfarer, effects, situational = 0.5, onl
       row.damage *= rateOf(m, 0);
       row.elements = row.elements.map((x, e) => x * rateOf(m, e));
       boosts.set({ ...m, why: `kept up by this attack's own ${SUB_NAMES[kinds[0]] ?? "hits"}` }, 1);
+    }
+    // "[Duchess] Dagger chain attack reprises event": a dagger chain's last blow replays what the chain dealt in the last seconds
+    if (context.kind === "weapon" && !context.crit && row.type === 1 && (row.key === "r1" || row.key === "r1b") && row.swings > 1) {
+      for (const m of reprises) {
+        const f = 1 + m.kr * m.amount * Math.min(1, RESTAGE_WINDOW / row.time);
+        row.damage *= f;
+        row.elements = row.elements.map((x) => x * f);
+        boosts.set({ ...m, r: f, why: `its last blow replays ${Math.round(m.kr * 100)}% of the chain's last ${RESTAGE_WINDOW}s (window assumed)` }, 1);
+      }
     }
     // Ailments: the weapon's own buildup and "Attacks inflict ..." relics
     row.buildup = 0;
@@ -525,19 +547,52 @@ export function attackRows(gd, data, nightfarer, effects, situational = 0.5, onl
     const suited = Boolean(w.h) || total <= 0 || w.cr.reduce((x, y, i) => x + (good[i] ? y : 0), 0) >= total * 0.6;
     const base = { name: w.n, type: w.t, suited, rarity: w.r, weapon: w, ar: ar.reduce((x, y) => x + y, 0), arBy: ar };
     const status = statusOf(w);
+    const restageId = `c:${w.id}:skill`;
+    const forRestage = restage > 0 && (!only || only === restageId);
+    const first = rows.length;
     for (const move of data.movesets[w.mv] ?? []) {
       const id = `w:${w.id}:${move.k}`;
-      if (only && id !== only) continue;
-      finish({ ...base, id, icon: w.ic, kind: "weapon", move: w.aa ? "Shots" : data.moves[move.k], key: move.k, time: move.t, swings: move.n ?? 1, fp: 0, sc: (move.sc ?? 0) * (w.sr ?? 1) }, move.h,
-        { kind: "weapon", type: w.t, power, poise: w.p, status, dots: w.sd ?? {}, melee: !w.aa });
+      if (only && id !== only && !forRestage) continue;
+      const crit = CRIT_KEYS.has(move.k);
+      // A critical hit is the weapon's own critical animation, times its critical multiplier
+      finish({ ...base, id, icon: w.ic, kind: crit ? "crit" : "weapon", move: w.aa ? "Shots" : data.moves[move.k] ?? move.k, key: move.k, time: move.t, swings: move.n ?? 1, fp: 0, sc: (move.sc ?? 0) * (w.sr ?? 1) }, move.h,
+        { kind: "weapon", type: w.t, power: crit ? (h, e) => power(h, e) * (w.cm ?? 1) : power, poise: w.p, status, dots: w.sd ?? {}, melee: !w.aa, crit });
+    }
+    // The Nightfarer's character skill and Ultimate Art, made with this weapon: motion values on its attack power ("ab": the
+    // whole attack power, dealt as the hit's own elements)
+    const heroPower = (h, e) => (h.ab ? ar.reduce((x, y) => x + y, 0) * h.m[e] : power(h, e));
+    const sk = w.aa || w.sp !== undefined ? null : moves.skill; // not with a bow's ammunition or a catalyst's spells
+    if (sk?.h && (!only || only === restageId)) {
+      finish({ ...base, id: restageId, icon: w.ic, kind: "charSkill", move: sk.n, key: cooldown > 0 ? "cskill" : "cskillx", time: Math.max(sk.t, cooldown), cooldown, swings: 1, fp: 0, sc: sk.sc ?? 0 }, sk.h,
+        { kind: "weapon", type: w.t, power: heroPower, poise: w.p });
+    }
+    const ult = sk === null ? null : moves.ult;
+    if (ult?.h && (!only || only === `u:${w.id}:ult`)) {
+      finish({ ...base, id: `u:${w.id}:ult`, icon: w.ic, kind: "ult", move: ult.n, key: "ult", time: ult.t, swings: 1, fp: 0, sc: 0 }, ult.h,
+        { kind: "weapon", type: w.t, power: heroPower, poise: w.p });
     }
     // A starting armament also has the skill a relic puts on it
     const given = w.va === undefined ? [] : arts.map((a) => data.skills[`${a}/${w.va}`]);
     for (const skill of new Set([data.skills[w.sk], ...given])) {
       const id = `k:${w.id}:${skill?.n}`;
-      if (!skill || NEEDS_SPELL.has(skill.n) || (only && id !== only)) continue;
+      if (!skill || NEEDS_SPELL.has(skill.n) || (only && id !== only && !forRestage)) continue;
       finish({ ...base, id, icon: skill.ic, art: skill.art, kind: "skill", move: skill.n, key: skill.stance ? "stance" : "skill", time: skill.t, swings: 1, fp: skill.fp * fpRate[2], sc: (skill.sc ?? 0) * (w.sr ?? 1) }, skill.h,
         { kind: "weapon", type: w.t, power, poise: w.p, status, dots: w.sd ?? {}, melee: !w.aa });
+    }
+    // Restage: replays what enemies took in the last seconds, once per cooldown; used right after this weapon's best burst in that
+    // window (one big hit, or as much of a chain as fits)
+    if (forRestage && sk && !sk.h) {
+      const burst = (r) => Math.min(r.damage, Math.max(r.best, r.rate * RESTAGE_WINDOW));
+      const mine = rows.slice(first).filter((r) => (r.kind === "weapon" || r.kind === "skill") && !NO_RATE.has(r.key) && r.damage > 0);
+      const src = mine.reduce((x, r) => (!x || burst(r) > burst(x) ? r : x), null);
+      if (only) rows.length = first;
+      if (src && cooldown > 0) {
+        const damage = restage * burst(src);
+        const f = damage / src.damage;
+        rows.push({ ...base, id: restageId, icon: w.ic, kind: "charSkill", move: `${sk.n} (${src.kind === "skill" ? src.move : src.move})`, key: "cskill", time: cooldown, cooldown, swings: 1, fp: 0, stamina: 0,
+          damage, best: damage, rate: damage / cooldown, dps: damage / cooldown, sustained: damage / cooldown, uses: WINDOW / cooldown, limit: null, poise: 0, buildup: 0, dot: 0,
+          elements: src.elements.map((x) => x * f), boosts: src.boosts, hits: [], restage: { rate: restage, window: RESTAGE_WINDOW, of: src.id, move: src.move, burst: burst(src) } });
+      }
     }
     if (w.g && (!only || only === `w:${w.id}:guard`)) {
       // Guard boost: how much of a blocked hit's stamina damage is kept; relics lower what is left
@@ -693,7 +748,7 @@ export function rankRows(rows, { metric = "dps", goals = null, kind = "all", ele
   for (const r of rows) {
     if (guard !== (r.key === "guard") || r.kind === "item" || !list.every((g) => g.fits(r))) continue; // items are stand-ins
     if (kind !== "all" && r.kind !== kind) continue;
-    if (type !== "all" && (WEAPON_TYPES[r.type] !== type || (r.kind !== "weapon" && r.kind !== "skill"))) continue;
+    if (type !== "all" && (WEAPON_TYPES[r.type] !== type || !WEAPON_KINDS.has(r.kind))) continue;
     // Mostly that element, so "Fire" doesn't list a physical attack with a sliver of fire
     if (element !== "all" && !guard && r.elements[element] < r.damage * 0.4) continue;
     if (q && !`${r.name} ${r.move} ${WEAPON_TYPES[r.type] ?? ""}`.toLowerCase().includes(q)) continue;
@@ -707,7 +762,7 @@ export function rankRows(rows, { metric = "dps", goals = null, kind = "all", ele
   out.sort((x, y) => y.score - x.score);
   const best = new Map();
   for (const { r, values } of out) {
-    const key = r.kind === "weapon" || r.kind === "skill" ? `${Math.floor(r.weapon.id / 10000)}|${r.move}` : `${r.name}|${r.move}`;
+    const key = WEAPON_KINDS.has(r.kind) ? `${Math.floor(r.weapon.id / 10000)}|${r.move}` : `${r.name}|${r.move}`;
     const prev = best.get(key);
     if (prev) prev.versions++;
     else if (best.size < limit) best.set(key, { ...r, value: values[0], values, versions: 0 });

@@ -289,6 +289,20 @@ MOVES = [  # id, label, animations (one-handed), chained
 # Standard Attack" boosts. An R1 pressed in the swing's combo window (115) continues the chain; one pressed once any action
 # is allowed again (4, after that window) starts it over, so that is where a repeated first swing can follow.
 FIRST = {"r1": ("r1f", "First R1 (repeated)"), "r1b": ("r1bf", "Two-handed first R1 (repeated)")}
+# Critical hits: the weapon's riposte (on a staggered or stance-broken enemy) and backstab animations. Their damage comes from
+# event 304, whose second number is the behaviour judge; the weapon's criticalMultiplier then scales it.
+CRITS = [("crit", "Critical hit", 31700), ("backstab", "Backstab", 31710)]
+HEROES = ["Wylder", "Guardian", "Ironeye", "Duchess", "Raider", "Revenant", "Recluse", "Executor", "Scholar", "Undertaker"]
+
+
+def heft(h):
+    """Rough size of a hit, for picking the biggest: motion values (x100) plus flat damage."""
+    m = h.get("m", 0)
+    return ((m if isinstance(m, (int, float)) else max(m)) * 100 + sum(h.get("f", ()))) * h.get("n", 1)
+
+
+def same_hit(a, b):
+    return a.get("m") == b.get("m") and a.get("f") == b.get("f")
 
 
 def num(v):
@@ -371,6 +385,8 @@ class Extract:
         aec = A.get(row, "overwriteAttackElementCorrectId")
         if aec > 0:
             hit["a"] = aec
+        if "m" in hit and not any(flat) and A.get(row, "isAddBaseAtk") and isinstance(hit["m"], list):
+            hit["ab"] = 1  # the whole attack power, dealt as these elements (Nightfarer moves: Wylder's fire spread)
         return hit
 
     def sparks(self, row):
@@ -378,7 +394,7 @@ class Extract:
         ring = B.get(row, "HitBulletID") if row in B else -1
         return ring in B and B.get(ring, "numShoot") >= 8 and B.get(ring, "isUseSharedHitList") and B.get(ring, "homingAngle") <= 0
 
-    def bullet(self, row, depth=0, parent=None):
+    def bullet(self, row, depth=0, parent=None, mv=False):
         """The hits one projectile lands on one target: its own, and those of what it turns into. A stage with the same
         damage as the one before it is the same projectile flying on, and projectiles that scatter away from each other
         (no homing, wide spread) land once. Projectiles that share a hit list are marked with how long (seconds) a target
@@ -388,7 +404,7 @@ class Extract:
             return []
         out = []
         hit = self.attack(B.get(row, "atkId_Bullet"))
-        if hit and not hit.get("f"):
+        if hit and not hit.get("f") and not (mv and hit.get("m")):
             hit = None
         n = max(1, min(B.get(row, "numShoot"), 16))
         shared = B.get(row, "isUseSharedHitList") and B.get(row, "dmgHitRecordLifeTime")
@@ -397,14 +413,14 @@ class Extract:
             hit = hit and dict(hit, shared=shared)
         if n > 1 and B.get(row, "homingAngle") <= 0 and abs(B.get(row, "shootAngleInterval")) * (n - 1) > 60:
             n = 1
-        if hit and hit["f"] != parent:
+        if hit and not (parent and same_hit(hit, parent)):
             out.append(hit)
-        here = hit["f"] if hit else parent
+        here = hit if hit else parent
         for child in (B.get(row, "HitBulletID"), B.get(row, "intervalCreateBulletId")):
             # Sparks that fly off in all directions from where it struck: not a sure second hit
             if child > 0 and child != row and not (child == B.get(row, "intervalCreateBulletId") and self.sparks(child)):
-                for h in self.bullet(child, depth + 1, here):
-                    if all(h["f"] != o["f"] for o in out):
+                for h in self.bullet(child, depth + 1, here, mv):
+                    if all(not same_hit(h, o) for o in out):
                         out.append(h)
         return [dict(h, n=h.get("n", 1) * n) if h.get("n", 1) * n > 1 else h for h in out]
 
@@ -413,7 +429,7 @@ class Extract:
         """[(seconds, hits)] -> hits. Projectiles sharing a hit list can't hit the same target again until it drops off the list."""
         out, until = [], -1.0
         for t, hits in sorted(shots, key=lambda x: x[0]):
-            free = sorted((h for h in hits if "shared" in h), key=lambda h: -sum(h["f"]))
+            free = sorted((h for h in hits if "shared" in h), key=lambda h: -heft(h))
             out += [h for h in hits if "shared" not in h]
             if free and t >= until:
                 out.append({k: v for k, v in free[0].items() if k != "shared"})
@@ -432,7 +448,7 @@ class Extract:
                 hit = self.attack(ref)
                 return [hit] if hit else []
             if kind == 1:
-                return self.bullet(ref)
+                return self.bullet(ref, mv=series >= 6)
             return []
         return None
 
@@ -458,16 +474,17 @@ class Extract:
                     break
         return total
 
-    def swings(self, events, variation, skill=False):
-        """[(frame, hits)] for the melee hits and projectiles of an animation. Hitboxes that start together are one swing (strongest kept)."""
+    def swings(self, events, variation, skill=False, hero=False):
+        """[(frame, hits)] for the melee hits and projectiles of an animation. Hitboxes that start together are one swing (strongest kept).
+        hero: a Nightfarer's own move, whose judges 6000-8999 are behaviour series 6-8."""
         found = []
         for t, s, e, p in events:
             if t not in (1, 2):
                 continue
             judge = struct.unpack_from("<i", p, 8)[0]
-            if not 0 <= judge < 9000:
+            if not 0 <= judge < 9000 or (hero and judge < 6000):
                 continue  # 9000+: projectiles that only fly while a weapon buff is up
-            series, j = (3, judge - 3000) if judge >= 3000 else (1, judge)
+            series, j = (judge // 1000, judge % 1000) if hero else (3, judge - 3000) if judge >= 3000 else (1, judge)
             if t == 2 and not skill and judge < 3000:
                 continue
             hits = self.behavior(variation, j, series)
@@ -476,7 +493,7 @@ class Extract:
             found.append((s, e, t, judge, hits))
         found.sort(key=lambda x: x[0])
         out = []
-        size = lambda hits: sum((h.get("m", 0) if isinstance(h.get("m", 0), (int, float)) else max(h["m"])) * 100 * h.get("n", 1) + sum(h.get("f", ())) * h.get("n", 1) for h in hits)
+        size = lambda hits: sum(heft(h) for h in hits)
         for s, e, t, judge, hits in found:
             if t == 1 and out and out[-1][2] == 1 and s < out[-1][1] + 0.01 and s - out[-1][0] < 4:
                 if size(hits) > size(out[-1][3]):
@@ -488,7 +505,7 @@ class Extract:
             lands, until = {}, -1.0
             for i, (t, hits) in enumerate(shots):
                 if hits and t >= until:
-                    best = max(hits, key=lambda h: sum(h["f"]))
+                    best = max(hits, key=heft)
                     lands[i], until = {k: v for k, v in best.items() if k != "shared"}, t + best["shared"]
             out = [(s, e, t, [h for h in hits if "shared" not in h] + ([lands[i]] if i in lands else [])) for i, (s, e, t, hits) in enumerate(out)]
         return [(s, hits) for s, _, _, hits in out if hits]
@@ -556,6 +573,17 @@ class Extract:
                 out.append(move)
                 if first and steps > 1:
                     out.append(first)
+        if ammo is None:
+            for key, label, a in CRITS:
+                events = self.anim(cats, a)
+                hits, last = [], None
+                for t, s, e, p in events or ():
+                    if t == 304 and (got := self.behavior(variation, struct.unpack_from("<i", p, 4)[0], 1)):
+                        hits += got
+                        last = s if last is None else max(last, s)
+                if hits:
+                    end = self.cancel(events, last, (4, 115, 116)) or self.cancel(events, last, (16, 26, 22))
+                    out.append({"k": key, "t": num(seconds(events, end if end is not None else last + 30)), "h": hits})
         return out
 
     def skill(self, art, variation):
@@ -683,6 +711,8 @@ class Extract:
                 "ae": W.get(w, "attackElementCorrectId"), "p": num(W.get(w, "saWeaponDamage") * R.get(top, "saWeaponAtkRate")),
                 "b": num(R.get(top, "baseAtkRate")),
             }
+            if abs(W.get(w, "criticalMultiplier") - 1) > 1e-4:
+                weapon["cm"] = num(W.get(w, "criticalMultiplier"))
             if abs(W.get(w, "staminaConsumptionRate") - 1) > 1e-4:
                 weapon["sr"] = num(W.get(w, "staminaConsumptionRate"))
             if W.get(w, "enableGuard"):
@@ -784,6 +814,60 @@ class Extract:
             "growth": {i: [[num(RC.get(i, f"addPoint{k}")) for k in range(1, 6)], [num(RC.get(i, f"addRate{k}")) for k in range(1, 6)]] for i in sorted(tables) if i in RC},
             "decay": [num(PC.get(pc, f"resistRecoverPoint_{s}_Enemy")) for s in RECOVER],
         }
+
+    def hero_moves(self, menu):
+        """Each Nightfarer's character skill and Ultimate Art: { index: { skill: {n, t, h, cd}, ult: {n, t, h} } }. They are the
+        Nightfarer's own animations (category 900 + index; skills 5x0000, Ultimate Arts 6x0000), and their hits are motion values
+        on the equipped weapon's attack power (subcategory 122: character skill, 123: Ultimate Art). The first animation of each
+        that deals damage is taken. cd: the skill's cooldown in seconds (0: none, the skill is a stance or a resource).
+        Restage (Duchess) deals no damage of its own: the game replays recent damage in code (combat.js)."""
+        H = self.p("HeroParam")
+        out = {}
+        for i, name in enumerate(HEROES):
+            cat, row = 900 + i, i + 1
+            t = self.tae.get(cat)
+            if not t or row not in H:
+                continue
+            entry = {}
+            for key, lo, title in (("skill", 500000, "characterSkillTitleId"), ("ult", 600000, "ultimateArtTitleId")):
+                n = menu.get(H.get(row, title), key)
+                for a in sorted(x for x in t.anims if lo + i * 10000 <= x < lo + (i + 1) * 10000):
+                    events = self.anim([cat], a)
+                    found = self.swings(events or [], 0, skill=True, hero=True)
+                    if not found:
+                        continue
+                    last = max(s for s, _ in found)
+                    end = self.cancel(events, last, (4, 115, 116)) or self.cancel(events, last, (16, 26, 22, 32))
+                    # The same projectile fired twice on one frame (Soulblood Song's pair): one hit
+                    hits, seen = [], set()
+                    for f, hs in found:
+                        for h in hs:
+                            if (key2 := (round(f), json.dumps(h, sort_keys=True))) not in seen:
+                                seen.add(key2)
+                                hits.append(h)
+                    move = {"n": n, "a": a, "t": num(seconds(events, end if end is not None else last + 30)), "h": hits}
+                    if (cost := self.stamina(events, 0, skill=True)):
+                        move["sc"] = cost
+                    entry[key] = move
+                    break
+                else:
+                    entry[key] = {"n": n}  # no damage of its own
+                if key == "skill":
+                    entry[key]["cd"] = num(H.get(row, "characterAbilityCooldown"))
+            out[i] = entry
+        return out
+
+    def skill_rates(self, ids, names):
+        """{relic effect id: {ks: Restage's share of recent damage}} or {kr: the share a dagger chain's finisher replays}. The
+        relic's own special effect only marks it; the rate is on the row after it, which the game's code applies."""
+        A, S = self.p("AttachEffectParam"), self.p("SpEffectParam")
+        out = {}
+        for i in sorted(ids):
+            p = A.get(i, "passiveSpEffectId_1") if i in A else -1
+            if p > 0 and p + 1 in S and S.get(p + 1, "characterSkillAttackRate") > 0:
+                rate = num(S.get(p + 1, "characterSkillAttackRate"))
+                out[i] = {"kr": rate} if re.search(r"dagger chain", names.get(i, ""), re.I) else {"ks": rate}
+        return out
 
     def heroes(self):
         H = self.p("HeroStatusParam")
@@ -1013,21 +1097,24 @@ class Extract:
                     out[i] = change
         return out
 
-    def build(self, effect_ids, effect_names):
+    def build(self, effect_ids, effect_names, menu=None):
         A = self.p("AttachEffectParam")
         arts = self.start_arts(effect_ids)
         weapons, movesets, skills = self.weapons(sorted(set(arts.values())))
         effects = self.relic_effects(effect_ids)
         for i, change in self.stat_swaps(effect_names).items():
             effects.setdefault(i, []).append({"st": change})
+        for i, m in self.skill_rates(effect_ids, effect_names).items():
+            effects.setdefault(i, []).append(m)
+        hero_moves = self.hero_moves(menu or {})
         spells = self.spells()
-        hits = [h for m in movesets.values() for x in m for h in x["h"]] + [h for s in skills.values() for h in s["h"]]
+        hits = [h for m in movesets.values() for x in m for h in x["h"]] + [h for s in skills.values() for h in s["h"]] + [h for e in hero_moves.values() for m in e.values() for h in m.get("h", [])]
         aec = {w["ae"] for w in weapons} | {h["a"] for h in hits if "a" in h}
         curves = {c for w in weapons for c in w["ct"]} | {c for w in weapons for c in w.get("sg", {}).values()} | {100, 101, 104}  # max HP from Vigor, FP from Mind, stamina from Endurance
         return {
             "source": self.label, "heroes": self.heroes(), "curves": self.curves(curves), "scaling": self.element_scaling(aec),
-            "moves": {**{k: label for k, label, _, _ in MOVES}, **dict(FIRST.values())}, "weapons": weapons, "movesets": movesets, "skills": skills, "spells": spells,
-            "effects": effects, "startArts": arts,
+            "moves": {**{k: label for k, label, _, _ in MOVES}, **dict(FIRST.values()), **{k: label for k, label, _ in CRITS}}, "weapons": weapons, "movesets": movesets, "skills": skills, "spells": spells,
+            "effects": effects, "startArts": arts, "heroMoves": hero_moves,
             "effectIcons": {i: icon for i in sorted(effects) if i in A and (icon := A.get(i, "statusIconId")) > 0},
             **({"enemies": enemies} if (enemies := self.enemies()) else {}),
         }
@@ -1046,8 +1133,16 @@ def main():
         read = lambda *p: open(os.path.join(mod, *p), "rb").read()
         jobs.append(("mmv", Extract(os.path.join(mod, "regulation.bin"), read("chr", "c0000.anibnd.dcx"),
                                     read("msg", "engus", "item_dlc01.msgbnd.dcx"), f"More Map Variations ({os.path.basename(os.path.dirname(mod))})")))
+    menu = {}
+    for k, v in bnd4(undcx(archives.read("/msg/engus/menu_dlc01.msgbnd.dcx"))).items():
+        if k.startswith("CL_MenuText"):
+            menu.update({i: t for i, t in read_fmg(v).items() if t})
+    names = {int(i): gd["effects"][str(k)]["name"] for i, k in gd["effectIdToKey"].items()}
+    if os.path.exists(mmv_names):
+        for i, e in json.load(open(mmv_names, encoding="utf-8"))["effects"].items():
+            names.setdefault(int(i), e if isinstance(e, str) else e.get("name", ""))
     for name, x in jobs:
-        data = x.build(ids, {int(i): gd["effects"][str(k)]["name"] for i, k in gd["effectIdToKey"].items()})
+        data = x.build(ids, names, menu)
         path = os.path.join(DATA, f"combat-{name}.json")
         with open(path, "w", encoding="utf-8") as f:
             json.dump(data, f, ensure_ascii=False, separators=(",", ":"))

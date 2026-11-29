@@ -7,7 +7,7 @@
 // the search settles it), so what a Nightfarer is bad at drops out by itself. Next to the winners: attacks in general (relics
 // are chosen before an expedition hands out its weapons) and the starting armament.
 import { categoryById, categoryEffects } from "./categories.js";
-import { ELEMENT_NAMES, HIT_KEYS, METRICS, NO_RATE, WEAPON_TYPES, attackRows, bend, collectModifiers, vitals } from "./combat.js";
+import { ELEMENT_NAMES, HIT_KEYS, METRICS, NO_RATE, WEAPON_KINDS, WEAPON_TYPES, attackRows, bend, collectModifiers, vitals } from "./combat.js";
 import { weightForRank } from "./priority.js";
 
 const ELEMENT = { physical: 0, magic: 1, fire: 2, lightning: 3, holy: 4 };
@@ -49,6 +49,10 @@ export function sliceOf(id) {
   if (HIT_KEYS[id]) return { metric: "best", keys: HIT_KEYS[id] };
   if (AILMENT[id] !== undefined) return { metric: "dps", status: AILMENT[id] };
   if (id === "weaponSkill") return { metric: "dps", kind: "skill" };
+  // The Nightfarer's own moves: a skill on its cooldown; an Ultimate Art or a critical hit per use
+  if (id === "skillPower") return { metric: "dps", kind: "charSkill" };
+  if (id === "ultPower") return { metric: "burst", kind: "ult" };
+  if (id === "crit") return { metric: "burst", kind: "crit" };
   if (id === "fastAttacks") return { metric: "dps", chains: true };
   if (id === "stance") return { metric: "poise" };
   if (ELEMENT[id] !== undefined) return { metric: "dps", element: ELEMENT[id] };
@@ -63,7 +67,7 @@ export const inSlice = (s, r) => (r.kind === "item") === (s.items !== undefined)
   && (s.keys === undefined || s.keys.includes(r.key))
   && (!s.chains || (r.kind === "weapon" && r.swings > 1 && !RESTARTS.has(r.key)))
   && (s.status === undefined || r.builds?.[s.status] > 0)
-  && (s.type === undefined || ((r.kind === "weapon" || r.kind === "skill") && WEAPON_TYPES[r.type] === s.type))
+  && (s.type === undefined || (WEAPON_KINDS.has(r.kind) && WEAPON_TYPES[r.type] === s.type))
   && valueOf(r, s.metric) > 0 && (!METRICS[s.metric].rate || (r.dps > 0 && !NO_RATE.has(r.key))); // a single hit may need a set-up, a rate may not
 const valueOf = (r, metric) => METRICS[metric].value(r);
 const RESTARTS = new Set(["r1f", "r1bf"]); // the first swing over and over: not a chain
@@ -153,7 +157,7 @@ async function plansFor(g, max, ctx) {
   const tops = topOf(rows.map(measure));
   const value = (r) => blend(measure(r), tops);
   // One candidate per spell, skill and weapon; those that could still win get their relics estimated
-  const names = (r) => (r.spell ? r.name : r.kind === "skill" ? `skill ${r.move}` : `weapon ${Math.floor(r.weapon.id / 10000)}`);
+  const names = (r) => (r.spell ? r.name : r.kind === "skill" ? `skill ${r.move}` : `${r.kind} ${Math.floor(r.weapon.id / 10000)}`);
   const bare = bestPer(rows, names, value);
   const candidates = bare.filter((r) => value(r) >= value(bare[0]) * WORTH_TRYING).slice(0, Math.round(260 / metrics.length));
   const scored = [];

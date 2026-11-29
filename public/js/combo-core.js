@@ -48,7 +48,7 @@ const PENALTY_MISSING_LEVEL = f(-0.1);
 
 export const TOP_RESULTS = 50;
 // Searches are remembered between visits (search-cache.js): raise this whenever a change here finds different combos
-export const ENGINE_VERSION = 6;
+export const ENGINE_VERSION = 7;
 const TOP_GROUP_RESULTS = 200;
 const BUCKET_RESULTS = 20; // per requirement signature
 const TRACK_MAX_BELOW = 10; // a max-stacks limit below this is tracked exactly in signatures
