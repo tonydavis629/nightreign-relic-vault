@@ -72,7 +72,7 @@ export const inSlice = (s, r) => (r.kind === "item") === (s.items !== undefined)
 const valueOf = (r, metric) => METRICS[metric].value(r);
 const RESTARTS = new Set(["r1f", "r1bf"]); // the first swing over and over: not a chain
 const family = (r) => (r.kind === "skill" ? "weapon" : r.kind);
-const FAMILY = { weapon: "Weapons", sorcery: "Sorceries", incantation: "Incantations" };
+const FAMILY = { weapon: "Weapons", sorcery: "Sorceries", incantation: "Incantations", charSkill: "Character skill" };
 /** Anything goes with these traits: they join whatever the others aim at. */
 const broad = (id) => ["attack", "strike", "sustained", "burst", "perFp", "stance"].includes(id);
 
@@ -200,7 +200,7 @@ async function plansFor(g, max, ctx) {
       (r) => (r.spell ? r.name : type ? Math.floor(r.weapon.id / 10000) : r.type), value).slice(0, GENERAL);
     const at = Math.max(0, ...scored.filter((s) => !s.swap && family(s.row) === f).map((s) => s.at));
     if (set.length < 2 || at < (natural || scored[0].at) * 0.7) continue;
-    const what = type ? `${type}s` : FAMILY[f];
+    const what = f === "charSkill" ? `${set[0].move.replace(/ \(.*/, "")} with ${type ? `${type.toLowerCase()}s` : "weapons"}` : type ? `${type}s` : FAMILY[f];
     general.push({ key: `any:${f}`, label: `${element === undefined ? what : `${ELEMENT_NAMES[element]} ${what.toLowerCase()}`} in general`, rows: set, extra: true, at });
   }
   general.sort((x, y) => y.at - x.at);
