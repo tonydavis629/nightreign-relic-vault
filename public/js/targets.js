@@ -42,16 +42,17 @@ const TYPICAL = Math.log(1.05);
  * max hp, fp, stamina, which need no attack), or null when there is nothing to measure.
  */
 export function sliceOf(id) {
-  if (id === "attack") return { metric: "dps" };
+  // Damage of a weapon is the weapon as a whole: its best attack with the character skill in between (combat.js "kit")
+  if (id === "attack") return { metric: "dps", kit: "kit" };
   if (id === "strike") return { metric: "best" };
   if (id === "sustained" || id === "burst" || id === "perFp") return { metric: id };
   if (VITALS.has(id)) return { metric: id, vital: true };
   if (ITEM_SETS[id]) return { metric: "dps", items: ITEM_SETS[id] };
   if (HIT_KEYS[id]) return { metric: "best", keys: HIT_KEYS[id] };
   if (AILMENT[id] !== undefined) return { metric: "dps", status: AILMENT[id] };
-  if (id === "weaponSkill") return { metric: "dps", kind: "skill" };
+  if (id === "weaponSkill") return { metric: "dps", kit: "kitskill" };
   // The Nightfarer's own moves: a skill on its cooldown; an Ultimate Art or a critical hit per use
-  if (id === "skillPower") return { metric: "dps", kind: "charSkill" };
+  if (id === "skillPower") return { metric: "dps", kit: "kit", cs: true };
   if (id === "ultPower") return { metric: "burst", kind: "ult" };
   if (id === "crit") return { metric: "burst", kind: "crit" };
   if (id === "fastAttacks") return { metric: "dps", chains: true };
@@ -64,6 +65,7 @@ export function sliceOf(id) {
 
 /** Is an attack among those a goal covers (its sliceOf)? */
 export const inSlice = (s, r) => (r.kind === "item") === (s.items !== undefined) && (s.items === undefined || s.items.includes(r.item)) && (s.kind === undefined || r.kind === s.kind)
+  && (s.kit === undefined ? !(KITS.has(r.key) && (s.chains || s.keys || s.status !== undefined || (s.metric !== "dps" && s.metric !== "sustained" && s.metric !== "poise"))) : !WEAPON_KINDS.has(r.kind) ? s.kit === "kit" && !s.cs : r.key === s.kit) && (!s.cs || r.parts?.cs)
   && (s.element === undefined || r.elements[s.element] >= r.damage * 0.4)
   && (s.keys === undefined || s.keys.includes(r.key))
   && (!s.chains || (r.kind === "weapon" && r.swings > 1 && !RESTARTS.has(r.key)))
@@ -72,6 +74,7 @@ export const inSlice = (s, r) => (r.kind === "item") === (s.items !== undefined)
   && valueOf(r, s.metric) > 0 && (!METRICS[s.metric].rate || (r.dps > 0 && !NO_RATE.has(r.key))); // a single hit may need a set-up, a rate may not
 const valueOf = (r, metric) => METRICS[metric].value(r);
 const RESTARTS = new Set(["r1f", "r1bf"]); // the first swing over and over: not a chain
+const KITS = new Set(["kit", "kitskill"]); // a weapon as a whole: only the goals about a weapon's damage as a whole
 const family = (r) => (r.kind === "skill" ? "weapon" : r.kind);
 const FAMILY = { weapon: "Weapons", sorcery: "Sorceries", incantation: "Incantations", charSkill: "Character skill" };
 /** Anything goes with these traits: they join whatever the others aim at. */
@@ -215,7 +218,7 @@ async function plansFor(g, max, ctx) {
     const art = ctx.data.startArts?.[e.id];
     if (!art || given.has(art)) continue;
     const r = attackRows(ctx.gd, ctx.data, ctx.nightfarer, [...ctx.base, e], ctx.situational).rows
-      .filter((x) => x.kind === "skill" && x.art === art && x.weapon.h && slices.every((sl) => inSlice(sl, x)))
+      .filter((x) => x.weapon?.h && (x.kind === "skill" ? x.art === art : x.key === "kitskill" && x.parts?.main.art === art) && slices.every((sl) => inSlice(sl, x)))
       .reduce((x, y) => (!x || value(y) > value(x) ? y : x), null);
     if (r) given.set(art, { ...single(r), key: `start:${art}`, needs: e, extra: true, at: value(r) });
   }
@@ -257,7 +260,8 @@ async function plansFor(g, max, ctx) {
     if (members.length < MIN_GROUP && !(type && members.length)) continue;
     const kind = members[0].kind;
     const what = `${WEAPON_TYPES[t]?.toLowerCase() ?? "weapon"}s`;
-    const base = kind === "charSkill" ? `${members[0].move.replace(/ \(.*/, "")} with ${what}` : kind === "ult" ? `${members[0].move} with ${what}` : kind === "crit" ? `Critical hits with ${what}` : `${what[0].toUpperCase()}${what.slice(1)} in general`;
+    const cs = slices.some((sl) => sl.cs) && members[0].parts?.cs, ws = slices.some((sl) => sl.kit === "kitskill");
+    const base = cs ? `${what[0].toUpperCase()}${what.slice(1)} with ${members[0].move.split(" + ").pop()}` : ws ? `${what[0].toUpperCase()}${what.slice(1)} with their own skills` : kind === "charSkill" ? `${members[0].move.replace(/ \(.*/, "")} with ${what}` : kind === "ult" ? `${members[0].move} with ${what}` : kind === "crit" ? `Critical hits with ${what}` : `${what[0].toUpperCase()}${what.slice(1)} in general`;
     const label = swap ? `${base} (${swap.effect.name.replace(/^\[\w+\] /, "")})` : base;
     groups.push({ key: `type:${t}${swap ? `:${swap.id}` : ""}`, label: element === undefined ? label : `${ELEMENT_NAMES[element]} ${label.toLowerCase()}`, rows: members,
       at: members.reduce((x, r) => x + (reached.get(`${r.id}|${swap?.id ?? ""}`) ?? judge(r) * scale), 0) / members.length, ...(swap && { needs: swap }),

@@ -195,7 +195,7 @@ const planned = (nf, ids, relics = rack("Physical Attack Up +3", "Magic Attack P
   planTargets(gd, data, nf, ids.map((id, i) => ({ id, rank: 3 + i, exclude: [] })), [], 0.5, context(nf, relics));
 
 test("damage goals aim at the attacks that end up strongest", async () => {
-  assert.deepEqual(sliceOf("attack"), { metric: "dps" });
+  assert.deepEqual(sliceOf("attack"), { metric: "dps", kit: "kit" });
   assert.deepEqual(sliceOf("weapon.katana"), { metric: "dps", type: "Katana" });
   assert.equal(sliceOf("runes"), null);
   assert.ok(sliceOf("hp").vital);

@@ -548,11 +548,13 @@ export function attackRows(gd, data, nightfarer, effects, situational = 0.5, onl
     const base = { name: w.n, type: w.t, suited, rarity: w.r, weapon: w, ar: ar.reduce((x, y) => x + y, 0), arBy: ar };
     const status = statusOf(w);
     const restageId = `c:${w.id}:skill`;
-    const forRestage = restage > 0 && (!only || only === restageId);
+    const kitIds = [`w:${w.id}:kit`, `w:${w.id}:kitskill`];
+    const whole = !only || only === restageId || kitIds.includes(only); // needs every attack of this weapon
+    const forRestage = restage > 0 && whole;
     const first = rows.length;
     for (const move of data.movesets[w.mv] ?? []) {
       const id = `w:${w.id}:${move.k}`;
-      if (only && id !== only && !forRestage) continue;
+      if (only && id !== only && !whole) continue;
       const crit = CRIT_KEYS.has(move.k);
       // A critical hit is the weapon's own critical animation, times its critical multiplier
       finish({ ...base, id, icon: w.ic, kind: crit ? "crit" : "weapon", move: w.aa ? "Shots" : data.moves[move.k] ?? move.k, key: move.k, time: move.t, swings: move.n ?? 1, fp: 0, sc: (move.sc ?? 0) * (w.sr ?? 1) }, move.h,
@@ -562,7 +564,7 @@ export function attackRows(gd, data, nightfarer, effects, situational = 0.5, onl
     // whole attack power, dealt as the hit's own elements)
     const heroPower = (h, e) => (h.ab ? ar.reduce((x, y) => x + y, 0) * h.m[e] : power(h, e));
     const sk = w.aa || w.sp !== undefined ? null : moves.skill; // not with a bow's ammunition or a catalyst's spells
-    if (sk?.h && (!only || only === restageId)) {
+    if (sk?.h && whole) {
       finish({ ...base, id: restageId, icon: w.ic, kind: "charSkill", move: sk.n, key: cooldown > 0 ? "cskill" : "cskillx", time: Math.max(sk.t, cooldown), cooldown, swings: 1, fp: 0, sc: sk.sc ?? 0 }, sk.h,
         { kind: "weapon", type: w.t, power: heroPower, poise: w.p });
     }
@@ -575,17 +577,16 @@ export function attackRows(gd, data, nightfarer, effects, situational = 0.5, onl
     const given = w.va === undefined ? [] : arts.map((a) => data.skills[`${a}/${w.va}`]);
     for (const skill of new Set([data.skills[w.sk], ...given])) {
       const id = `k:${w.id}:${skill?.n}`;
-      if (!skill || NEEDS_SPELL.has(skill.n) || (only && id !== only && !forRestage)) continue;
+      if (!skill || NEEDS_SPELL.has(skill.n) || (only && id !== only && !whole)) continue;
       finish({ ...base, id, icon: skill.ic, art: skill.art, kind: "skill", move: skill.n, key: skill.stance ? "stance" : "skill", time: skill.t, swings: 1, fp: skill.fp * fpRate[2], sc: (skill.sc ?? 0) * (w.sr ?? 1) }, skill.h,
         { kind: "weapon", type: w.t, power, poise: w.p, status, dots: w.sd ?? {}, melee: !w.aa });
     }
     // Restage: replays what enemies took in the last seconds, once per cooldown; used right after this weapon's best burst in that
     // window (one big hit, or as much of a chain as fits)
     if (forRestage && sk && !sk.h) {
-      const burst = (r) => Math.min(r.damage, Math.max(r.best, r.rate * RESTAGE_WINDOW));
+      const burst = (r) => Math.max(r.best, r.dps * RESTAGE_WINDOW); // at its 10 s pace (stamina and FP included), or its biggest hit
       const mine = rows.slice(first).filter((r) => (r.kind === "weapon" || r.kind === "skill") && !NO_RATE.has(r.key) && r.damage > 0);
       const src = mine.reduce((x, r) => (!x || burst(r) > burst(x) ? r : x), null);
-      if (only) rows.length = first;
       if (src && cooldown > 0) {
         const damage = restage * burst(src);
         const f = damage / src.damage;
@@ -593,6 +594,37 @@ export function attackRows(gd, data, nightfarer, effects, situational = 0.5, onl
           damage, best: damage, rate: damage / cooldown, dps: damage / cooldown, sustained: damage / cooldown, uses: WINDOW / cooldown, limit: null, poise: 0, buildup: 0, dot: 0,
           elements: src.elements.map((x) => x * f), boosts: src.boosts, hits: [], restage: { rate: restage, window: RESTAGE_WINDOW, of: src.id, move: src.move, burst: burst(src) } });
       }
+    }
+    // The weapon as a whole: the best 10 s DPS of all its attacks (moves and its own skill; stamina waited for, FP running out),
+    // with the character skill on its cooldown in between (Restage replaying that attack's best 2 seconds). "kitskill": the same,
+    // playing its skill (a relic-given one too).
+    if (whole && w.sp === undefined) {
+      const mine = rows.slice(first);
+      const cs = mine.find((r) => r.kind === "charSkill" && r.key === "cskill" && r.cooldown > 0);
+      const kitOf = (key, main) => {
+        const lost = cs && !cs.restage ? Math.min(1, (moves.skill?.t ?? 0) / cs.cooldown) : 0; // the skill's own animation time
+        // Restage replays what is being played: this attack's best 2 seconds
+        const add = !cs ? 0 : cs.restage ? (restage * Math.max(main.best, main.dps * RESTAGE_WINDOW)) / cs.cooldown : cs.damage / cs.cooldown;
+        const dps = main.dps * (1 - lost) + add, sustained = main.sustained * (1 - lost) + add;
+        const f = (main.dps * (1 - lost)) / (main.dps || 1);
+        const elements = main.elements.map((x, e) => (x / (main.damage || 1)) * main.dps * (1 - lost) * WINDOW + (cs ? (cs.elements[e] / (cs.damage || 1)) * add * WINDOW : 0));
+        return { ...base, id: `w:${w.id}:${key}`, icon: main.icon ?? w.ic, kind: "weapon", key, move: cs ? `${main.move} + ${cs.restage ? sk?.n ?? "skill" : cs.move}` : main.move, time: WINDOW, swings: main.swings,
+          damage: dps * WINDOW, best: Math.max(main.best, cs?.best ?? 0), rate: main.rate * (1 - lost) + add, dps, sustained, uses: main.uses, limit: main.limit, poise: main.poise * f, fp: main.fp, stamina: main.stamina,
+          buildup: main.buildup, builds: main.builds, status: main.status, ailment: main.ailment, dot: main.dot, elements, hits: [],
+          boosts: [...new Set([...(main.boosts ?? []), ...(cs?.boosts ?? [])])], parts: { main: { id: main.id, move: main.move, kind: main.kind, art: main.art, dps: main.dps }, ...(cs && { cs: { id: cs.id, move: cs.restage ? sk?.n ?? cs.move : cs.move, dps: add, every: cs.cooldown } }) } };
+      };
+      const repeatable = mine.filter((r) => (r.kind === "weapon" || r.kind === "skill") && !NO_RATE.has(r.key) && r.dps > 0);
+      const best = repeatable.reduce((x, r) => (!x || r.dps > x.dps ? r : x), null);
+      const skills = repeatable.filter((r) => r.kind === "skill");
+      const bestSkill = skills.reduce((x, r) => (!x || r.dps > x.dps ? r : x), null);
+      if (best && (!only || only === kitIds[0])) rows.push(kitOf("kit", best));
+      if (bestSkill && (!only || only === kitIds[1])) rows.push(kitOf("kitskill", bestSkill));
+    }
+    // Asked for one row that needed the others: just that one
+    if (only && whole) {
+      const keep = rows.slice(first).filter((r) => r.id === only);
+      rows.length = first;
+      rows.push(...keep);
     }
     if (w.g && (!only || only === `w:${w.id}:guard`)) {
       // Guard boost: how much of a blocked hit's stamina damage is kept; relics lower what is left

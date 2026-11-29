@@ -1435,10 +1435,11 @@ function perfRow(r, i, list, combo, comboIndex, result, data) {
     ? ["physical", "magic", "fire", "lightning", "holy"].map((n, e) => `${n} ${perfNumber(r.negation[e])}%`)
     : [
       !has("dps") && !NO_RATE.has(r.key) && `${perfNumber(r.dps)} DPS`,
-      !has("burst") && `${perfNumber(r.damage)} damage${r.swings > 1 ? ` in ${r.swings} swings` : ""}`,
-      r.restage ? `${Math.round(r.restage.rate * 100)}% of ${perfNumber(r.restage.burst)} (${r.restage.move}, best ${r.restage.window}s) replayed every ${r.cooldown.toFixed(1)}s; window assumed`
+      !has("burst") && !r.parts && `${perfNumber(r.damage)} damage${r.swings > 1 ? ` in ${r.swings} swings` : ""}`,
+      r.parts ? `${r.parts.main.move} ${perfNumber(r.parts.main.dps)} DPS${r.parts.cs ? ` + ${r.parts.cs.move} ${perfNumber(r.parts.cs.dps)} DPS (every ${r.parts.cs.every.toFixed(1)}s)` : ""}`
+        : r.restage ? `${Math.round(r.restage.rate * 100)}% of ${perfNumber(r.restage.burst)} (${r.restage.move}, best ${r.restage.window}s) replayed every ${r.cooldown.toFixed(1)}s; window assumed`
         : r.cooldown > 0 ? `every ${r.cooldown.toFixed(1)}s (cooldown)` : r.key === "ult" ? "per Ultimate Art" : r.kind === "crit" ? `per ${r.key === "backstab" ? "backstab" : "critical hit"}${r.weapon.cm ? `, ×${r.weapon.cm} critical` : ""}`
-        : r.key === "stance" ? "from a stance" : `${r.time.toFixed(2)}s`,
+        : r.parts ? false : r.key === "stance" ? "from a stance" : `${r.time.toFixed(2)}s`,
       r.poise > 0 && `${perfNumber(r.poise)} poise`,
       has("sustained") && r.fp > 0 && r.sustained < r.dps * 0.999 && "FP runs out",
       r.buildup > 0 && `${perfNumber(r.buildup)} ${STATUS_NAMES[r.status].toLowerCase()}`,
