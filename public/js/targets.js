@@ -206,9 +206,20 @@ async function plansFor(g, max, ctx) {
   }
   general.sort((x, y) => y.at - x.at);
   // The weapon they always have (a mod's extra versions of it come second)
-  const own = g.rows.filter((r) => r.kind === "weapon" && r.weapon.h && r.weapon.sp === undefined && !/shield/i.test(WEAPON_TYPES[r.type]));
+  const own = g.rows.filter((r) => WEAPON_KINDS.has(r.kind) && r.weapon.h && r.weapon.sp === undefined && !/shield/i.test(WEAPON_TYPES[r.type]));
   const original = own.filter((r) => r.weapon.id % 1000000 === 750000);
   const starting = bestPer(original.length ? original : own, (r) => r.weapon.h, value).map((r) => ({ ...single(r), extra: true }));
+  // ... and the skills relics put on it ("Changes compatible armament's skill to Hoarfrost Stomp"): a plan each, wearing the relic
+  const given = new Map();
+  for (const e of ctx.all ?? []) {
+    const art = ctx.data.startArts?.[e.id];
+    if (!art || given.has(art)) continue;
+    const r = attackRows(ctx.gd, ctx.data, ctx.nightfarer, [...ctx.base, e], ctx.situational).rows
+      .filter((x) => x.kind === "skill" && x.art === art && x.weapon.h && slices.every((sl) => inSlice(sl, x)))
+      .reduce((x, y) => (!x || value(y) > value(x) ? y : x), null);
+    if (r) given.set(art, { ...single(r), key: `start:${art}`, needs: e, extra: true, at: value(r) });
+  }
+  starting.push(...[...given.values()].sort((x, y) => y.at - x.at).slice(0, 3));
 
   // A goal built for attacks in general on purpose (target "any:weapon" ...): that plan alone
   const aimedAt = g.cats.map((c) => c.target?.id).find((id) => id?.startsWith("any:"));
@@ -218,14 +229,14 @@ async function plansFor(g, max, ctx) {
   // A run hands out its weapons, so a build is for a kind of weapon, not one: each weapon type the Nightfarer can use as they are
   // (or the type asked for), every weapon in it by its own best attack (its own moves and its own skill), judged by their mean.
   // Single attacks stay for spells, and for the starting armament (above), which is always there.
-  // Only what suits the Nightfarer as they are: an attribute swap on the relics doesn't make another kind of weapon theirs
-  // (Duchess with Strength from a swap is still not an axe user). Pinning a weapon still works for anything.
+  // What weapons suit is the level 15 stats, relics included: an attribute swap on the relics (Duchess with Strength) opens
+  // up the weapon types those stats suit, as a plan that wears the swap
   const held = (r) => WEAPON_KINDS.has(r.kind);
   const byType = new Map();
   for (const r of rows) {
     if (!held(r) || r.weapon.h) continue;
     const swap = chosen ? null : ctx.able.has(r.id) ? ctx.able.get(r.id) : undefined;
-    if (swap !== null) continue;
+    if (swap === undefined) continue;
     const k = `${r.type}|${swap?.id ?? ""}`;
     if (!byType.has(k)) byType.set(k, { t: r.type, swap, list: [] });
     byType.get(k).list.push(r);
@@ -246,7 +257,8 @@ async function plansFor(g, max, ctx) {
     if (members.length < MIN_GROUP && !(type && members.length)) continue;
     const kind = members[0].kind;
     const what = `${WEAPON_TYPES[t]?.toLowerCase() ?? "weapon"}s`;
-    const label = kind === "charSkill" ? `${members[0].move.replace(/ \(.*/, "")} with ${what}` : kind === "ult" ? `${members[0].move} with ${what}` : kind === "crit" ? `Critical hits with ${what}` : `${what[0].toUpperCase()}${what.slice(1)} in general`;
+    const base = kind === "charSkill" ? `${members[0].move.replace(/ \(.*/, "")} with ${what}` : kind === "ult" ? `${members[0].move} with ${what}` : kind === "crit" ? `Critical hits with ${what}` : `${what[0].toUpperCase()}${what.slice(1)} in general`;
+    const label = swap ? `${base} (${swap.effect.name.replace(/^\[\w+\] /, "")})` : base;
     groups.push({ key: `type:${t}${swap ? `:${swap.id}` : ""}`, label: element === undefined ? label : `${ELEMENT_NAMES[element]} ${label.toLowerCase()}`, rows: members,
       at: members.reduce((x, r) => x + (reached.get(`${r.id}|${swap?.id ?? ""}`) ?? judge(r) * scale), 0) / members.length, ...(swap && { needs: swap }),
       ...(ceiling && { ceiling, estimate: new Map(metrics.map((m, i) => [m, members.reduce((x, r) => x + (reachedBy.get(`${r.id}|${swap?.id ?? ""}`)?.[i] ?? measure(swap ? withSwap(swap, r) : r)[i]), 0) / members.length])) }) });
@@ -278,7 +290,7 @@ export async function planTargets(gd, data, nightfarer, categories, base, situat
   const swaps = pool.filter((p) => p.effect.nightfarer === nightfarer && (data.effects[p.id] ?? []).some((m) => m.st?.some((v) => v >= 5)));
   for (const s of swaps) for (const r of attackRows(gd, data, nightfarer, [...base, s], situational).rows) if (r.suited && !able.has(r.id)) able.set(r.id, s);
   const useful = pool.filter((e) => collectModifiers(gd, data, [e], nightfarer, 1).length);
-  const ctx = { gd, data, nightfarer, base, situational, relics, vessels, pool: useful, able, tick };
+  const ctx = { gd, data, nightfarer, base, situational, relics, vessels, pool: useful, all: pool, able, tick };
   const groups = [];
   for (const c of wanted) {
     const slice = sliceOf(c.id);
