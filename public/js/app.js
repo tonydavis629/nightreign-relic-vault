@@ -5,7 +5,7 @@ import { Color, EffectType, ItemType, RELIC_COLORS, createGameData, isSameGroup,
 import { availableEffects as computeAvailableEffects, buildCharacter } from "./model.js";
 import { archetypesOf } from "./archetypes.js";
 import { emptyBuild, familyName, familyOf, fitStacks, fromStored, newAvoid, newCategory, newWanted, orBetterFamily, ownPriorities, perStrength, signature, summary, toStored, wantsAnything } from "./builds.js";
-import { ATTACK_KINDS, ELEMENT_NAMES, METRICS, NO_RATE, STATUS_NAMES, WEAPON_TYPES, WINDOW, attackRows, enemyList, enemyOf, explainAttack, rankRows, schoolNames, vitals } from "./combat.js";
+import { ATTACK_KINDS, ELEMENT_NAMES, METRICS, NO_RATE, STATUS_NAMES, WEAPON_KINDS, WEAPON_TYPES, WINDOW, attackRows, enemyList, enemyOf, explainAttack, rankRows, schoolNames, vitals } from "./combat.js";
 import { CATEGORIES, SITUATIONAL, categoryById, categoryEffects, memberStrength } from "./categories.js";
 import { DIMENSIONS, combine, effectValue } from "./effect-values.js";
 import { MAX_RANK, clampRank, importanceOf, rankForImportance, weightForRank } from "./priority.js";
@@ -1406,10 +1406,15 @@ function comboPerf(combo, result, data) {
   const filter = perfFilter();
   const situational = SITUATIONAL[result.situational]?.factor ?? 0.5;
   const lists = attackLists(result);
-  const key = JSON.stringify([data.source, data.enemy ?? "", result.nightfarer, situational, filter, lists.map((l) => l.id), effects.map((e) => e.id).sort((x, y) => x - y)]);
+  // Built for a kind of weapon: list only those weapons (a stat swap in the combo doesn't bring in others)
+  const kinds = [...(combo.targets?.values() ?? [])].filter((t) => t.rows.length > 1).flatMap((t) => t.rows);
+  const weapons = new Set(kinds.filter((r) => WEAPON_KINDS.has(r.kind)).map((r) => Math.floor(r.weapon.id / 10000)));
+  const key = JSON.stringify([data.source, data.enemy ?? "", result.nightfarer, situational, filter, lists.map((l) => l.id), effects.map((e) => e.id).sort((x, y) => x - y), [...weapons]]);
   let perf = perfCache.get(key);
   if (!perf) {
-    const { rows, stats } = attackRows(state.gd, data, result.nightfarer, effects, situational);
+    const all = attackRows(state.gd, data, result.nightfarer, effects, situational);
+    const stats = all.stats;
+    const rows = weapons.size ? all.rows.filter((r) => !WEAPON_KINDS.has(r.kind) || weapons.has(Math.floor(r.weapon.id / 10000)) || r.weapon.h) : all.rows;
     perf = { lists: lists.map((l) => ({ ...l, rows: rankRows(rows, { ...filter, goals: l.goals, metric: l.metric }, PERF_ROWS) })), stats };
     if (perfCache.size > 400) perfCache.clear();
     perfCache.set(key, perf);

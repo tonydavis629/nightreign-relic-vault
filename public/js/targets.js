@@ -34,6 +34,7 @@ const SIDE_PLANS = 2; // ... when something else matters more
 const WORTH_TRYING = 0.45; // an attack this far behind before relics can't catch up
 const CEILING_TRIES = 8; // attacks tried to see what a measure could reach by itself
 const GENERAL = 14; // attacks averaged for a kind of attack in general
+const MIN_GROUP = 3; // weapons a weapon type needs (that the Nightfarer can use) to be built for
 const TYPICAL = Math.log(1.05);
 
 /**
@@ -148,7 +149,7 @@ async function plansFor(g, max, ctx) {
   const single = (r) => ({ key: r.id, label: `${r.name}${r.spell ? "" : ` · ${r.move}`}`, rows: [r] });
   if (g.rows.length === 1) return [single(g.rows[0])];
   // Naming a kind of attack or a weapon type is a choice: take it as it is. Otherwise what the Nightfarer is bad at is out.
-  const chosen = slices.some((s) => (s.kind !== undefined && s.kind !== "skill") || s.type !== undefined);
+  const chosen = slices.some((s) => (s.kind !== undefined && !WEAPON_KINDS.has(s.kind)) || s.type !== undefined);
   const able = chosen ? [] : g.rows.filter((r) => ctx.able.has(r.id));
   const rows = (able.length ? able : g.rows).filter((r) => r.spell || r.weapon.sp === undefined); // nobody builds for hitting with a staff
   const element = slices.find((s) => s.element !== undefined)?.element;
@@ -214,9 +215,50 @@ async function plansFor(g, max, ctx) {
   const pick = aimedAt && general.find((p) => p.key === aimedAt);
   if (pick) return [{ ...pick, extra: false }];
 
-  const order = max <= MIXED_PLANS ? [winners[0], general[0] ?? starting[0], starting[0], winners[1]] : [...winners, ...general.slice(0, 2), ...starting];
+  // A run hands out its weapons, so a build is for a kind of weapon, not one: each weapon type the Nightfarer can use as they are
+  // (or the type asked for), every weapon in it by its own best attack (its own moves and its own skill), judged by their mean.
+  // Single attacks stay for spells, and for the starting armament (above), which is always there.
+  // Only what suits the Nightfarer as they are: an attribute swap on the relics doesn't make another kind of weapon theirs
+  // (Duchess with Strength from a swap is still not an axe user). Pinning a weapon still works for anything.
+  const held = (r) => WEAPON_KINDS.has(r.kind);
+  const byType = new Map();
+  for (const r of rows) {
+    if (!held(r) || r.weapon.h) continue;
+    const swap = chosen ? null : ctx.able.has(r.id) ? ctx.able.get(r.id) : undefined;
+    if (swap !== null) continue;
+    const k = `${r.type}|${swap?.id ?? ""}`;
+    if (!byType.has(k)) byType.set(k, { t: r.type, swap, list: [] });
+    byType.get(k).list.push(r);
+  }
+  const swapped = new Map();
+  const withSwap = (swap, r) => {
+    if (!swapped.has(swap)) swapped.set(swap, new Map(attackRows(ctx.gd, ctx.data, ctx.nightfarer, [...ctx.base, swap], ctx.situational).rows.map((x) => [x.id, x])));
+    return swapped.get(swap).get(r.id) ?? r;
+  };
+  // Judged as the attacks are above: by what the best relics for them could reach (estimated for attacks that weren't candidates)
+  const reached = new Map(scored.map((x) => [`${x.row.id}|${x.swap?.id ?? ""}`, x.at]));
+  const reachedBy = new Map(scored.map((x) => [`${x.row.id}|${x.swap?.id ?? ""}`, x.values]));
+  const scale = scored.length ? scored[0].at / (value(scored[0].row) || 1) : 1;
+  const groups = [];
+  for (const { t, swap, list } of byType.values()) {
+    const judge = (r) => value(swap ? withSwap(swap, r) : r);
+    const members = bestPer(list, (r) => Math.floor(r.weapon.id / 10000), judge).slice(0, GENERAL);
+    if (members.length < MIN_GROUP && !(type && members.length)) continue;
+    const kind = members[0].kind;
+    const what = `${WEAPON_TYPES[t]?.toLowerCase() ?? "weapon"}s`;
+    const label = kind === "charSkill" ? `${members[0].move.replace(/ \(.*/, "")} with ${what}` : kind === "ult" ? `${members[0].move} with ${what}` : kind === "crit" ? `Critical hits with ${what}` : `${what[0].toUpperCase()}${what.slice(1)} in general`;
+    groups.push({ key: `type:${t}${swap ? `:${swap.id}` : ""}`, label: element === undefined ? label : `${ELEMENT_NAMES[element]} ${label.toLowerCase()}`, rows: members,
+      at: members.reduce((x, r) => x + (reached.get(`${r.id}|${swap?.id ?? ""}`) ?? judge(r) * scale), 0) / members.length, ...(swap && { needs: swap }),
+      ...(ceiling && { ceiling, estimate: new Map(metrics.map((m, i) => [m, members.reduce((x, r) => x + (reachedBy.get(`${r.id}|${swap?.id ?? ""}`)?.[i] ?? measure(swap ? withSwap(swap, r) : r)[i]), 0) / members.length])) }) });
+  }
+  const spells = winners.filter((w) => !held(w.rows[0])).map((w) => ({ ...w, at: reached.get(`${w.rows[0].id}|${w.needs?.id ?? ""}`) ?? value(w.rows[0]) * scale }));
+  const ranked = [...groups, ...spells].sort((x, y) => y.at - x.at);
+  // With a weapon type asked for, its group is what "in general" would be
+  const across = type && groups.length ? [] : general;
+  const order = max <= MIXED_PLANS ? [ranked[0], across[0] ?? starting[0], starting[0], ranked[1]] : [ranked[0], ...starting, ...across.slice(0, 2), ...ranked.slice(1)];
   const out = [];
-  for (const p of order) if (p && out.length < max && !out.some((x) => x.key === p.key)) out.push(p);
+  const same = (x, y) => x.rows.length === y.rows.length && x.rows.every((r) => y.rows.some((o) => o.id === r.id));
+  for (const p of order) if (p && out.length < max && !out.some((x) => x.key === p.key || same(x, p))) out.push(p);
   return out;
 }
 

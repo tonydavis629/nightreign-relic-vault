@@ -201,7 +201,8 @@ test("damage goals aim at the attacks that end up strongest", async () => {
   assert.ok(sliceOf("hp").vital);
   const wylder = await planned(WYLDER, ["attack"]);
   assert.ok(wylder.every((p) => p.groups[0].rows.every((r) => !r.spell)), "no spells for Wylder");
-  assert.ok(!wylder[0].extra && wylder[0].groups[0].rows.length === 1, "single attacks first");
+  assert.ok(!wylder[0].extra && wylder[0].groups[0].rows.length > 1, "a kind of weapon first: a run hands out its weapons");
+  assert.ok(wylder.every((p) => p.groups[0].rows.length > 1 || p.groups[0].rows[0].weapon?.h || p.groups[0].rows[0].spell), "single weapons only for the starting armament");
   assert.ok(wylder.some((p) => p.label === "Weapons in general") && wylder.some((p) => p.label.startsWith("Wylder's Greatsword")));
   const duchess = await planned(3, ["attack"]);
   assert.ok(duchess.every((p) => p.groups[0].rows.every((r) => r.kind !== "incantation")));
@@ -225,12 +226,12 @@ test("damage goals aim at the attacks that end up strongest", async () => {
   assert.deepEqual(picked.map((p) => p.groups[0].rows.map((r) => r.name)), [["Comet"]]);
 });
 
-test("an attribute swap on the relics opens up other attacks only when wearing it wins", async () => {
+test("an attribute swap on the relics doesn't make other weapons the Nightfarer's", async () => {
   const REVENANT = 5, swap = "[Revenant] Improved Strength, Reduced Faith";
   assert.ok((await planned(REVENANT, ["attack"], rack("Physical Attack Up +3"))).every((p) => !p.needs));
-  const opened = (await planned(REVENANT, ["attack"], rack("Physical Attack Up +3", swap))).find((p) => p.needs);
-  assert.equal(opened.needs.effect.name, swap);
-  assert.ok(!opened.groups[0].rows[0].suited, "out of reach without it");
+  const plans = await planned(REVENANT, ["attack"], rack("Physical Attack Up +3", swap));
+  assert.ok(plans.every((p) => !p.needs || p.groups[0].rows.every((r) => r.spell)), "weapon plans stay with what suits her as she is");
+  assert.ok(plans.every((p) => p.groups[0].rows.every((r) => r.suited || r.weapon?.h)));
   // Faith instead of Intelligence doesn't make Duchess better than her sorceries
   const duchess = await planned(3, ["attack"], rack("Physical Attack Up +3", "Magic Attack Power Up +2", "[Duchess] Improved Mind and Faith, Reduced Intelligence"));
   assert.ok(duchess.every((p) => p.groups[0].rows.every((r) => r.kind !== "incantation")));
